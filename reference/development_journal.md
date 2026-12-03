@@ -2749,3 +2749,31 @@ dependency records, and runtime version reporting of 1.19.12. Follow-on: deploy
 matching web/worker code with one worker and perform the documented coordinated
 search-cache/export purge at rollout. Creating or merging the PR does not
 perform that deployment or purge.
+
+---
+
+## Entry 085 - Propagate the file-location parent lookup index
+**Date:** 2026-12-03
+
+Aligned `FileLocationModel` metadata with upstream Alembic revision
+`21d6b8f0a4c9`: `ix_file_locations_file_id` is a non-unique B-tree index on
+`file_locations(file_id)`. This supports parent-file lookups and foreign-key
+checks without changing file-location uniqueness or lifecycle behavior.
+Concurrent index creation remains the upstream migration's responsibility;
+this application change does not execute database DDL.
+
+Affected components: `archives_application/models.py` and the index metadata
+regression test in `tests/test_model_indexes.py`. The same index declaration
+was propagated separately to the Linux and desktop scraper models.
+
+Verification: the full application suite passed 335 tests with 3 optional
+live-store tests skipped, including the new index metadata/PostgreSQL DDL test.
+Both scraper models passed offline syntax, import, mapper-configuration, and
+PostgreSQL index-DDL checks; both Linux scraper CLI help entrypoints passed.
+No live database or file share was changed. Windows runtime smoke tests were
+not run.
+
+Follow-on: review the second index migration separately before propagating it.
+Project version bumps and lockfile updates are deferred so both index changes
+can share one release bump per project. Shared reference updates are also
+deferred until that review; this entry belongs to the first migration's commit.
