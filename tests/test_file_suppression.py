@@ -104,7 +104,7 @@ def test_last_location_cleanup_preserves_only_restricted_identity_and_history(ap
     file_id, file_hash = file.id, file.hash
     add_dependents(file)
     history = add_history(file)
-    unrelated = add_file(content=b"other content")
+    unrelated = add_file(content=b"other content", name="unrelated.pdf")
     add_dependents(unrelated)
     location = FileLocationModel.query.filter_by(file_id=file_id).one()
     outcome = location.remove_from_db()
@@ -273,6 +273,9 @@ def test_directory_cleanup_preserves_siblings_and_escapes_wildcards(app, directo
 
 
 def test_single_file_cleanup_removes_all_duplicate_index_rows(app):
+    # Model metadata now enforces the deployed index. This test exercises
+    # historical duplicate cleanup against a deliberately pre-index database.
+    db.session.execute(text("DROP INDEX uq_file_locations_path_ci"))
     file = add_file()
     add_dependents(file)
     db.session.add(FileLocationModel(file_id=file.id, file_server_directories="A", filename="plans.pdf"))
@@ -323,7 +326,7 @@ def test_move_reconciliation_cleans_missing_source_location(app, restricted):
 
 def test_snippet_sql_excludes_restricted_chunks_even_when_ids_are_requested_directly(app):
     restricted = add_file()
-    public = add_file(restricted=False, content=b"public content")
+    public = add_file(restricted=False, content=b"public content", name="public.pdf")
     add_dependents(restricted)
     add_dependents(public)
     db.session.execute(text("UPDATE file_content_fts_chunks SET chunk_text='PUBLIC TEXT' WHERE file_hash=:hash"),

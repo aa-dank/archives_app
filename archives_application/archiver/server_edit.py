@@ -1,6 +1,5 @@
 # archives_application/archiver/server_edit.py
 
-import datetime
 import errno
 import math
 import flask
@@ -10,8 +9,8 @@ import shutil
 from sqlalchemy import func
 from typing import List, Callable
 from archives_application import create_app, utils
-from archives_application.archiver import archiver_tasks
-from archives_application.models import ArchivedFileModel, FileLocationModel, FileModel
+from archives_application.archiver import archiver_tasks, file_locations
+from archives_application.models import FileLocationModel, FileModel
 # Create the app context so that tasks can access app extensions even though
 # they are not running in the main thread.
 app = create_app()
@@ -25,9 +24,9 @@ def directory_contents_quantities(dir_path: str, server_location: str, db: flask
     :param server_location: root directory of the file server
     :param db: SQLAlchemy database object (flask.current_app.extensions['sqlalchemy'])
     """
-    dir_query_str = dir_path.replace(server_location, '')[1:]
+    dir_query_str = file_locations.directory_from_app_path(dir_path, server_location)
     file_location_entries = db.session.query(FileLocationModel) \
-        .filter(FileLocationModel.file_server_directories.like(func.concat(dir_query_str, '%'))) \
+        .filter(file_locations.directory_predicate(dir_query_str)) \
         .join(FileModel, FileLocationModel.file_id == FileModel.id) \
         .with_entities(func.count(FileLocationModel.id).label('count'), func.sum(FileModel.size).label('total_size')) \
         .one()
@@ -91,11 +90,13 @@ class ServerEdit:
             # ...make sure that the old and new paths have the same parent directory
             old_parent_dir = os.path.dirname(self.old_path)
             new_parent_dir = os.path.dirname(self.new_path)
-            if old_parent_dir != new_parent_dir:
+            keys = file_locations.database_lower(flask.current_app.extensions['sqlalchemy'],
+                                                  [old_parent_dir, new_parent_dir])
+            if keys[old_parent_dir] != keys[new_parent_dir]:
                 raise Exception(f"Attempt at renaming paths failed. Parent directories are not the same: \n {self.new_path}\n{self.old_path}")
             
             # ...determine if new path already exists
-            if os.path.exists(self.new_path):
+            if os.path.exists(self.new_path) and not self._rename_targets_source():
                 raise Exception(f"Cannot rename to a path that already exists: {self.new_path}")
 
     def to_dict(self):
@@ -289,7 +290,7 @@ class ServerEdit:
                 
             try:
                 # if the new path already exists, throw an exception
-                if os.path.exists(self.new_path):
+                if os.path.exists(self.new_path) and not self._rename_targets_source():
                     raise Exception(f"Cannot rename to a path that already exists: {self.new_path}")
                 
                 os.rename(self.old_path, self.new_path)
@@ -342,7 +343,10 @@ class ServerEdit:
                     self._check_against_limits(files_limit, effected_data_limit)
 
                     # cannot move a directory within itself
-                    if self.new_path.startswith(self.old_path):
+                    keys = file_locations.database_lower(flask.current_app.extensions['sqlalchemy'],
+                                                          [self.old_path, self.new_path])
+                    if (keys[self.new_path] == keys[self.old_path]
+                            or keys[self.new_path].startswith(keys[self.old_path].rstrip(os.sep) + os.sep)):
                         raise Exception(
                             f"Cannot move a directory within itself.\nOld path: {self.old_path}\nNew path: {self.new_path}")
 
@@ -357,6 +361,9 @@ class ServerEdit:
 
                     # move directory and contents
                     shutil.move(self.old_path, unique_new_path, copy_function=shutil.copytree)
+                    # Retain the actual destination for the queued reconciliation,
+                    # including collision suffixes. Older jobs store only the parent.
+                    self._moved_directory_path = unique_new_path
                     self.change_executed = True
               
                 enqueueing_results = enqueue_change_task(self.add_move_to_db_task)
@@ -402,23 +409,18 @@ class ServerEdit:
         :param file_path: path to the file
         """
 
-        filename = utils.FileServerUtils.split_path(file_path)[-1]
-        path_parts = utils.FileServerUtils.split_path(file_path)[root_index:-1]
-        db_path = ServerEdit._safe_path_join(path_parts)   
-        location_entry_removed = False
-        file_entry_removed = False
-        location_entry = db.session.query(FileLocationModel)\
-            .filter(FileLocationModel.file_server_directories == db_path,
-                    FileLocationModel.filename == filename)\
-            .first()
-        
-        if location_entry:
-            outcome = location_entry.remove_from_db()
-            location_entry_removed = outcome["location_removed"]
-            file_entry_removed = outcome["file_removed"]
-            db.session.commit()
-        return location_entry_removed, file_entry_removed
-            
+        parts = utils.FileServerUtils.split_path(file_path)[root_index:]
+        directory = file_locations.canonical_directory('/'.join(parts[:-1]))
+        filename = file_locations.validate_filename(parts[-1])
+        locations = db.session.query(FileLocationModel).filter(
+            file_locations.location_predicate(directory, filename)).all()
+        location_removed = file_removed = False
+        for location in locations:
+            outcome = location.remove_from_db()
+            location_removed |= outcome['location_removed']
+            file_removed |= outcome['file_removed']
+        db.session.commit()
+        return location_removed, file_removed
 
     def add_deletion_to_db_task(self, queue_id):
         """Reconcile a physical deletion, committing each complete location cleanup."""
@@ -433,22 +435,14 @@ class ServerEdit:
             }
 
             try:
-                root_index = len(utils.FileServerUtils.split_path(flask.current_app.config['ARCHIVES_LOCATION']))
-                relative_parts = utils.FileServerUtils.split_path(self.old_path)[root_index:]
+                archive_root = flask.current_app.config['ARCHIVES_LOCATION']
                 locations = db.session.query(FileLocationModel)
                 if self.is_file:
-                    locations = locations.filter_by(
-                        file_server_directories=self._safe_path_join(relative_parts[:-1]),
-                        filename=relative_parts[-1],
-                    )
+                    directory, filename = file_locations.location_from_app_path(self.old_path, archive_root)
+                    locations = locations.filter(file_locations.location_predicate(directory, filename))
                 else:
-                    directory = self._safe_path_join(relative_parts)
-                    # Match directory boundaries and escape literal % and _ in
-                    # names; deleting A must not remove indexed copies in A2.
-                    column = FileLocationModel.file_server_directories
-                    locations = locations.filter(
-                        (column == directory) | column.startswith(directory + os.sep, autoescape=True)
-                    )
+                    directory = file_locations.directory_from_app_path(self.old_path, archive_root)
+                    locations = locations.filter(file_locations.directory_predicate(directory))
 
                 # More than one indexed row can refer to a deleted path. Apply
                 # the same cleanup to every match, for files and directories.
@@ -466,227 +460,95 @@ class ServerEdit:
             return deletion_log
     
 
+    def _rename_targets_source(self):
+        """Allow an existing destination only for the same case-insensitive path."""
+        db = flask.current_app.extensions['sqlalchemy']
+        keys = file_locations.database_lower(db, [self.old_path, self.new_path])
+        return (keys[self.old_path] == keys[self.new_path]
+                and os.path.samefile(self.old_path, self.new_path))
+
     def add_renaming_to_db_task(self, queue_id):
-        """
-        This function is used to reconcile the database with a file rename operation.
-        It is a task function that is enqueued for a seperate thread to execute.
-        """
+        return self._reconcile_relocation(queue_id, moving=False)
 
-        with app.app_context():
-            db = flask.current_app.extensions['sqlalchemy']
-            utils.RQTaskUtils.initiate_task_subroutine(q_id=queue_id, sql_db=db)
-            file_server_root_index = len(utils.FileServerUtils.split_path(flask.current_app.config.get('ARCHIVES_LOCATION')))
-            rename_log = {}
-            rename_log['task_id'] = queue_id
-            rename_log['location_entries_effected'] = 0
-            rename_log['files_entries_effected'] = 0
-            rename_log['old_path'] = self.old_path
-            rename_log['new_path'] = self.new_path
-
-            if self.is_file:
-                rename_log['is_file'] = True
-                server_dirs = utils.FileServerUtils.split_path(self.old_path)[file_server_root_index:-1]
-                old_filename = utils.FileServerUtils.split_path(self.old_path)[-1]
-                new_filename = utils.FileServerUtils.split_path(self.new_path)[-1]
-                server_path = self._safe_path_join(server_dirs)
-                
-                # first make sure that if there is already a file with the new name, it is deleted,
-                # because it will have been replaced by the renamed file
-                new_location_entry_removed, some_file_entry_removed = self.record_file_server_file_removal(db, file_server_root_index, self.new_path)
-                if new_location_entry_removed:
-                    rename_log['location_entries_effected'] += 1
-                if some_file_entry_removed:
-                    rename_log['files_entries_effected'] += 1
-                
-                old_file_location_entry = db.session.query(FileLocationModel)\
-                    .filter(FileLocationModel.file_server_directories == server_path,
-                            FileLocationModel.filename == old_filename).first()
-
-                if old_file_location_entry:
-                    old_file_location_entry.filename = new_filename
-                    db.session.commit()
-                    rename_log['location_entries_effected'] += 1
-
-            # If the asset being renamed is a directory, we need to reflect the changed path 
-            # for all files within the directory
-            else:
-                rename_log['is_file'] = False
-                old_server_dirs = utils.FileServerUtils.split_path(self.old_path)[file_server_root_index:]
-                old_server_path = self._safe_path_join(old_server_dirs)
-                new_server_dirs = utils.FileServerUtils.split_path(self.new_path)[file_server_root_index:]
-                new_server_path = self._safe_path_join(new_server_dirs)
-                file_location_entries = db.session.query(FileLocationModel)\
-                    .filter(FileLocationModel.file_server_directories.like(func.concat(old_server_path, '%'))).all()
-                
-
-                for file_location_entry in file_location_entries:
-                    old_file_path = file_location_entry.file_server_directories
-                    old_path_list = utils.FileServerUtils.split_path(old_file_path)
-                    new_server_path = self._safe_path_join([*new_server_dirs, *old_path_list[len(new_server_dirs):]])
-                    
-                    #TODO what if a file with the same name already exists in the new location?
-                    existing_file_location_entry = db.session.query(FileLocationModel)\
-                        .filter(FileLocationModel.file_server_directories == new_server_path,
-                                FileLocationModel.filename == file_location_entry.filename).first()
-                    
-                    if existing_file_location_entry:
-                        existing_path = os.path.join(flask.current_app.config.get('ARCHIVES_LOCATION'), new_server_path)
-                        remove_location_entry, remove_file_entry = self.record_file_server_file_removal(db, file_server_root_index, file_path=existing_path)
-                        if remove_file_entry:
-                            rename_log['files_entries_effected'] += 1
-                        if remove_location_entry:
-                            rename_log['location_entries_effected'] += 1
-                    
-                    file_location_entry.file_server_directories = new_server_path
-                    file_location_entry.existence_confirmed = datetime.datetime.now()
-                    db.session.commit()
-                    rename_log['location_entries_effected'] += 1
-            
-            utils.RQTaskUtils.complete_task_subroutine(q_id=queue_id, sql_db=db, task_result=rename_log)
-            return rename_log
-                
-    
     def add_move_to_db_task(self, queue_id):
-        """
-        Reconciles the database with a file move operation. Basically, it changes the file_server_directories
-        for each file_location entry that is effected by the move. If the move is a file move, it also changes.
-        This is a task function that is enqueued for a seperate thread to execute.
-        """
+        return self._reconcile_relocation(queue_id, moving=True)
+
+    def _reconcile_relocation(self, queue_id, *, moving):
+        """Reconcile a completed edit using normalized identity and atomic cleanup."""
         with app.app_context():
             db = flask.current_app.extensions['sqlalchemy']
+            log = {'task_id': queue_id, 'old_path': self.old_path, 'new_path': self.new_path,
+                   'is_file': self.is_file, 'location_entries_effected': 0, 'files_entries_effected': 0}
             utils.RQTaskUtils.initiate_task_subroutine(q_id=queue_id, sql_db=db)
-            file_server_root_index = len(utils.FileServerUtils.split_path(flask.current_app.config.get('ARCHIVES_LOCATION')))
-            move_log = {}
-            move_log['task_id'] = queue_id
-            move_log['location_entries_effected'] = 0
-            move_log['files_entries_effected'] = 0
-            move_log['old_path'] = self.old_path
-            move_log['new_path'] = self.new_path
-
-            old_path_list = utils.FileServerUtils.split_path(self.old_path)
-            new_path_list = utils.FileServerUtils.split_path(self.new_path)
-            if self.is_file:
-                old_server_dirs_list = old_path_list[file_server_root_index:-1]
-                filename = old_path_list[-1]
-                old_server_path = self._safe_path_join(old_server_dirs_list)
-                new_server_path = self._safe_path_join(new_path_list[file_server_root_index:])
-
-                # first make sure that if there is already a file with the new name, it is deleted,
-                # because it will have been replaced by the moved file
-                new_location_entry_removed, some_file_entry_removed = self.record_file_server_file_removal(db, file_server_root_index, os.path.join(self.new_path, filename))
-                if new_location_entry_removed:
-                    move_log['location_entries_effected'] += 1
-                if some_file_entry_removed:
-                    move_log['files_entries_effected'] += 1
-
-                location_entry = db.session.query(FileLocationModel)\
-                    .filter(FileLocationModel.file_server_directories == old_server_path,
-                            FileLocationModel.filename == filename)\
-                    .first()
-                
-                if location_entry:
-                    location_entry.file_server_directories = new_server_path
-                    if os.path.exists(self.new_path):
-                        location_entry.existence_confirmed = datetime.datetime.now()
-                    db.session.commit()
-                    move_log['files_entries_effected'] += 1
-
-                # if there is not an entry for the file in db, add it.
+            try:
+                archive_root = flask.current_app.config['ARCHIVES_LOCATION']
+                if self.is_file:
+                    old_directory, old_filename = file_locations.location_from_app_path(self.old_path, archive_root)
+                    directory, filename = file_locations.location_from_app_path(self.new_path, archive_root)
+                    source = db.session.query(FileLocationModel).filter(
+                        file_locations.location_predicate(old_directory, old_filename)).first()
+                    if source is not None:
+                        changes = file_locations.relocate_location(db, source.id, directory, filename)
+                        db.session.commit()
+                        for key, increment in changes.items():
+                            log[key] += increment
+                    elif moving and not any(exclude(self.new_path) for exclude in self.exclusion_functions):
+                        if not os.path.isfile(self.new_path):
+                            raise FileNotFoundError(f'File does not exist at new path: {self.new_path}')
+                        result = file_locations.write_verified_file(
+                            db, self.new_path, archive_root, utils.FilesUtils.get_hash(self.new_path),
+                            os.path.getsize(self.new_path), cleanup_displaced=True)
+                        db.session.commit()
+                        log['location_entries_effected'] += 1
+                        log['files_entries_effected'] += result['Files Added']
                 else:
-            
-                    # if the file is excluded by the exclusion functions, do not add it to the database
-                    full_path = os.path.join(self.new_path, filename)
-                    if any([exclusion_func(full_path) for exclusion_func in self.exclusion_functions]):
-                        return move_log
-                    
-                    # Check if file exists before trying to hash it
-                    if not os.path.exists(self.new_path):
-                        move_log['error'] = f"File does not exist at new path: {self.new_path}"
-                        utils.RQTaskUtils.failed_task_subroutine(q_id=queue_id, sql_db=db, task_result=move_log)
-                        return move_log
-                    
-                    file_hash = utils.FilesUtils.get_hash(self.new_path)
-                    file_entry = None
-                    while not file_entry:
-                        
-                        file_entry = db.session.query(FileModel)\
-                            .filter(FileModel.hash == file_hash).first()
-                        if not file_entry:
-                            file_entry = FileModel(hash=file_hash,
-                                                   size=os.path.getsize(self.new_path),
-                                                   extension=filename.split('.')[-1])
-                            db.session.add(file_entry)
-                            db.session.flush()
-                            move_log['files_entries_effected'] += 1
-
-                    location_entry = FileLocationModel(file_server_directories=new_server_path,
-                                                       filename=filename,
-                                                       file_id=file_entry.id,
-                                                       existence_confirmed=datetime.datetime.now(),
-                                                       hash_confirmed=datetime.datetime.now())
-                    db.session.add(location_entry)
-                    db.session.commit()
-                    move_log['location_entries_effected'] += 1
-                    return move_log
-            
-            # if we are moving a directory, we need to move all files within the directory
-            else:
-                old_server_dirs_list = old_path_list[file_server_root_index:]
-                old_server_path = self._safe_path_join(old_server_dirs_list)
-                effected_location_entries = db.session.query(FileLocationModel)\
-                    .filter(FileLocationModel.file_server_directories.like(func.concat(old_server_path, '%'))).all()
-                
-                for location_entry in effected_location_entries:
-                    entry_dir_list = utils.FileServerUtils.split_path(location_entry.file_server_directories)
-                    new_location_list = new_path_list[file_server_root_index:] + entry_dir_list[len(old_server_dirs_list)-1:]
-                    new_location_server_dirs = self._safe_path_join(new_location_list)
-
-                    # remove any entries that are already in the new location
-                    existing_loc_path = os.path.join(flask.current_app.config.get('ARCHIVES_LOCATION'), new_location_server_dirs, location_entry.filename)
-                    remove_location_entry, remove_file_entry = self.record_file_server_file_removal(db, file_server_root_index, file_path=existing_loc_path)
-                    if remove_file_entry:
-                        move_log['files_entries_effected'] += 1
-                    if remove_location_entry:
-                        move_log['location_entries_effected'] += 1
-
-                    # check if the file exists in the new location. If it does, update the location entry.
-                    file_exists = os.path.exists(existing_loc_path)
-                    if file_exists:
-                        location_entry.file_server_directories = new_location_server_dirs
-                        location_entry.existence_confirmed = datetime.datetime.now()
-                        move_log['location_entries_effected'] += 1
-                    else:
-                        outcome = location_entry.remove_from_db()
-                        move_log['location_entries_effected'] += int(outcome["location_removed"])
-                        move_log['files_entries_effected'] += int(outcome["file_removed"])
-                    db.session.commit()
-
-                # check that all of the moved files are in the database by checking if they are in the effected_location_entries
-                # query results. If they are not, add them to the database.
-                move_result_path = os.path.join(*(new_path_list + [old_path_list[-1]]))
-                for root, _, files in os.walk(move_result_path):
-                    for relocated_file in files:
-                        located_in_db = False
-                        root_server_dirs_list = utils.FileServerUtils.split_path(root)[file_server_root_index:]
-                        root_server_dirs = self._safe_path_join(root_server_dirs_list)
-                        for location_entry in effected_location_entries:
-                            if location_entry.filename == relocated_file and location_entry.file_server_directories == root_server_dirs:
-                                located_in_db = True
-                                break
-                        
-                        if not located_in_db:
-                            # if the file is excluded by the exclusion functions, do not add it to the database
-                            full_path = os.path.join(root, relocated_file)
-                            if any([exclusion_func(full_path) for exclusion_func in self.exclusion_functions]):
-                                continue
-                            
-                            task_kwargs = {'filepath': os.path.join(root, relocated_file)}
-                            nk_results = utils.RQTaskUtils.enqueue_new_task(db= db,
-                                                                            enqueued_function=archiver_tasks.add_file_to_db_task,
-                                                                            task_kwargs=task_kwargs)
-
-
-            utils.RQTaskUtils.complete_task_subroutine(q_id=queue_id, sql_db=db, task_result=move_log)
-            return move_log
-
-
+                    old_directory = file_locations.directory_from_app_path(self.old_path, archive_root)
+                    # New jobs retain the exact moved directory. Historical jobs
+                    # carry its destination parent (or a suffixed destination).
+                    destination = self.new_path
+                    if moving:
+                        if hasattr(self, '_moved_directory_path'):
+                            destination = self._moved_directory_path
+                        elif not os.path.basename(destination).startswith(os.path.basename(self.old_path) + '_('):
+                            destination = os.path.join(destination, os.path.basename(self.old_path))
+                    new_directory = file_locations.directory_from_app_path(destination, archive_root)
+                    old_depth = len(old_directory.split('/')) if old_directory else 0
+                    snapshots = db.session.query(
+                        FileLocationModel.id, FileLocationModel.file_server_directories,
+                        FileLocationModel.filename,
+                    ).filter(file_locations.directory_predicate(old_directory)).all()
+                    for snapshot in snapshots:
+                        source = db.session.get(FileLocationModel, snapshot.id)
+                        if source is None:
+                            continue
+                        suffix = file_locations.canonical_directory(snapshot.file_server_directories).split('/')[old_depth:]
+                        directory = '/'.join([part for part in [new_directory, *suffix] if part])
+                        actual_path = os.path.join(archive_root, directory, snapshot.filename)
+                        if moving and not os.path.exists(actual_path):
+                            outcome = source.remove_from_db()
+                            changes = {'location_entries_effected': int(outcome['location_removed']),
+                                       'files_entries_effected': int(outcome['file_removed'])}
+                        else:
+                            changes = file_locations.relocate_location(db, source.id, directory, snapshot.filename)
+                        db.session.commit()
+                        for key, increment in changes.items():
+                            log[key] += increment
+                    if moving:
+                        for root, _, files in os.walk(destination):
+                            directory = file_locations.directory_from_app_path(root, archive_root)
+                            for filename in files:
+                                path = os.path.join(root, filename)
+                                if any(exclude(path) for exclude in self.exclusion_functions):
+                                    continue
+                                indexed = db.session.query(FileLocationModel.id).filter(
+                                    file_locations.location_predicate(directory, filename)).first()
+                                if indexed is None:
+                                    utils.RQTaskUtils.enqueue_new_task(
+                                        db=db, enqueued_function=archiver_tasks.add_file_to_db_task,
+                                        task_kwargs={'filepath': path})
+            except Exception:
+                db.session.rollback()
+                utils.RQTaskUtils.failed_task_subroutine(q_id=queue_id, sql_db=db, task_result=log)
+                raise
+            utils.RQTaskUtils.complete_task_subroutine(q_id=queue_id, sql_db=db, task_result=log)
+            return log

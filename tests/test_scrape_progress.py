@@ -231,14 +231,15 @@ def test_rq_timeout_is_reraised_with_checkpoint_preserved(app, monkeypatch):
 def test_failed_location_insert_rolls_back_new_content(app):
     write_file(app, "A/a.pdf")
 
-    def fail_insert(*args):
-        raise RuntimeError("injected location write failure")
+    def fail_insert(connection, cursor, statement, parameters, context, executemany):
+        if statement.startswith("INSERT INTO file_locations "):
+            raise RuntimeError("injected location write failure")
 
-    event.listen(FileLocationModel, "before_insert", fail_insert)
+    event.listen(db.engine, "before_cursor_execute", fail_insert)
     try:
         result = scrape(app)
     finally:
-        event.remove(FileLocationModel, "before_insert", fail_insert)
+        event.remove(db.engine, "before_cursor_execute", fail_insert)
     assert len(result["Errors"]) == 1
     assert db.session.query(FileModel).count() == 0
     assert db.session.query(FileLocationModel).count() == 0

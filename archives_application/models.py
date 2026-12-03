@@ -157,6 +157,13 @@ class FileLocationModel(db.Model):
     __tablename__ = "file_locations"
     __table_args__ = (
         db.Index(
+            "uq_file_locations_path_ci",
+            text("lower(file_server_directories)"),
+            text("lower(filename)"),
+            unique=True,
+            postgresql_using="btree",
+        ),
+        db.Index(
             "ix_file_locations_file_id",
             "file_id",
             unique=False,

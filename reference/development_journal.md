@@ -2777,3 +2777,52 @@ Follow-on: review the second index migration separately before propagating it.
 Project version bumps and lockfile updates are deferred so both index changes
 can share one release bump per project. Shared reference updates are also
 deferred until that review; this entry belongs to the first migration's commit.
+
+---
+
+## Entry 086 - Make location writers compatible with case-insensitive uniqueness
+**Date:** 2026-12-02
+**Author:** OpenAI Codex
+
+Upstream revision `6f29a1c8d3e0` now enforces `uq_file_locations_path_ci` on
+`lower(file_server_directories), lower(filename)`. Existing application writers
+could miss differently capitalized paths and fail when inserting them. Added a
+shared transactional writer used by queued indexing, daily scraping, and move
+fallback indexing. It inserts absent rows with the expression conflict target,
+then locks and updates existing locations in place, retaining their IDs and
+updating the verified content association and timestamps. Content creation also
+handles a competing insert of the same hash. Queued indexing preserves its
+displaced-content cleanup and restricted-identity retention policy; daily
+scraping continues to retain historical content rows.
+
+Deletion, relocation, quantity checks, and scoped scraping now compare paths
+using database `lower()` on both stored and supplied values. Bounded SQL batches
+normalize scoped discovery keys without assuming Python Unicode case parity.
+Directory predicates preserve boundaries and escape literal wildcard characters.
+Case-only relocation recognizes the source as its own destination and preserves
+hash verification timestamps. Rename validation permits an existing destination
+only when it is the same filesystem object and case-insensitive path. New move
+jobs retain their actual directory destination, including collision suffixes.
+Archival-event linkage follows the same case-insensitive filename/path matching.
+
+New writes validate archive-relative paths, use forward slashes and an empty
+directory for root files, and reject missing filenames, traversal, or paths
+outside the configured root while preserving capitalization and meaningful
+spaces. The model now declares the upstream unique expression index; no runtime
+DDL, NOT NULL migration, or change to the database's existing NULL semantics is
+introduced. Search scopes, directory-summary views, and project counts are
+outside this change.
+
+Verification: 336 local tests passed, with 3 optional live-store tests skipped.
+The index metadata regression and PostgreSQL compilation of conflict targets
+and reconciliation predicates passed. Disposable SQLite smoke checks covered
+case variants, changed content, stable IDs, destination replacement, root paths,
+wildcard boundaries, validation, and directory case changes. Existing fixtures
+now use distinct paths for distinct copies; the legacy duplicate-cleanup test
+explicitly removes the index only in its disposable database. Failure injection
+continues to check rollback at the SQL location write. Diff checks passed.
+
+Follow-on: the user owns step 5, including real PostgreSQL/concurrency and SMB
+verification and coordinated deployment. Other applications writing locations
+need their own compatible write handling. No live database, archive share,
+deployment, or companion application was changed.

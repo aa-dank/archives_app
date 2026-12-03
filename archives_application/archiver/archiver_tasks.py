@@ -10,6 +10,8 @@ import traceback
 from datetime import timedelta, datetime
 from typing import Callable
 from rq.timeouts import JobTimeoutException
+from sqlalchemy import func, literal
+from archives_application.archiver import file_locations
 
 
 # Create the app context so that tasks can access app extensions even though
@@ -34,65 +36,25 @@ def add_file_to_db_task(filepath: str,  queue_id: str, archiving: bool = False):
             utils.RQTaskUtils.initiate_task_subroutine(q_id=queue_id,
                                                        sql_db=db)
             
+            server_directories, filename = file_locations.location_from_app_path(
+                filepath, flask.current_app.config['ARCHIVES_LOCATION'])
             file_hash = utils.FilesUtils.get_hash(filepath)
-            file_id = None
-            filename = utils.FileServerUtils.split_path(filepath)[-1]
-            
-            # check if the file is already in the database and add it if it is not
-            while not file_id:
-                db_file_entry = db.session.query(FileModel).filter(FileModel.hash == file_hash).first()
-                if not db_file_entry:
-                    file_ext = filename.split('.')[-1]
-                    file_size = os.path.getsize(filepath)
-                    new_file = FileModel(hash=file_hash, size=file_size, extension=file_ext)
-                    db.session.add(new_file)
-                    # Keep the file row in the same transaction as its first
-                    # location. A failed location write must not leave a
-                    # canonical file row without a physical location.
-                    db.session.flush()
-                    file_id = new_file.id
-                
-                else:
-                    file_id = db_file_entry.id
-            
-            # extract the path from the root of the windows share
-            file_server_root_index = len(utils.FileServerUtils.split_path(flask.current_app.config.get('ARCHIVES_LOCATION')))
-            server_directories = filepath[:-(len(filename)+1)]
-            server_dirs_list = utils.FileServerUtils.split_path(server_directories)[file_server_root_index:]
-            server_directories = os.path.join(*server_dirs_list)
-
-            # check if the file location is already in the database and add it if it is not
-            db_file_location_entry = db.session.query(FileLocationModel).filter(FileLocationModel.file_server_directories == server_directories,
-                                                                                FileLocationModel.filename == filename).first()
-            
-            # if there is already already a file location that is the same as this loction,
-            # but the files are different, we remove the old file location and add the new one.
-            if db_file_location_entry and (db_file_location_entry.file_id != file_id):
-                db_file_location_entry.remove_from_db()
-                db_file_location_entry = None
-            
-            if not db_file_location_entry:
-                new_file_location = FileLocationModel(file_server_directories=server_directories,
-                                                    filename=filename,
-                                                    file_id=file_id,
-                                                    existence_confirmed = datetime.now(),
-                                                    hash_confirmed = datetime.now())
-                db.session.add(new_file_location)
-                db.session.commit()
-
-            # if the file is already in the database, update the existence_confirmed and hash_confirmed fields
-            else:
-                db_file_location_entry.existence_confirmed = datetime.now()
-                db_file_location_entry.hash_confirmed = datetime.now()
-                db.session.commit()
+            result = file_locations.write_verified_file(
+                db, filepath, flask.current_app.config['ARCHIVES_LOCATION'],
+                file_hash, os.path.getsize(filepath), cleanup_displaced=True)
+            file_id = result['file_id']
+            db.session.commit()
 
             # if adding the file to database is connected to archiving event, update associated archived_files entry   
             if archiving:
-                search_path = os.path.join(server_directories, filename)
-                archived_file = db.session.query(ArchivedFileModel).filter(ArchivedFileModel.destination_path.endswith(search_path),
-                                                                           ArchivedFileModel.filename == filename)\
-                                                                            .order_by(db.asc(ArchivedFileModel.date_archived))\
-                                                                                .first()
+                search_path = '/'.join(part for part in (server_directories, filename) if part)
+                escaped_path = search_path.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+                destination = func.lower(func.replace(ArchivedFileModel.destination_path, chr(92), '/'))
+                archived_file = db.session.query(ArchivedFileModel).filter(
+                    (destination == func.lower(literal(search_path)))
+                    | destination.like(func.lower(literal('%/' + escaped_path)), escape='\\'),
+                    func.lower(ArchivedFileModel.filename) == func.lower(literal(filename)),
+                ).order_by(db.asc(ArchivedFileModel.date_archived)).first()
                 if archived_file:
                     archived_file.file_id = file_id
                 else:
@@ -161,35 +123,14 @@ def _persist_scraped_file(db, file, archives_location, file_hash, file_size):
     """Commit observed content and its path together, returning counter changes.
 
     The caller rolls back failures. Replaying an existing path updates its content
-    association instead of inserting another location. Historical content rows
-    and pre-existing duplicate locations are retained.
+    association instead of inserting another location, including case variants.
+    Historical content rows are retained.
     """
-    filename = os.path.basename(file)
-    db_file = db.session.query(FileModel).filter_by(hash=file_hash).first()
-    file_is_new = db_file is None
-    if file_is_new:
-        db_file = FileModel(hash=file_hash, size=file_size, extension=filename.split(".")[-1].lower())
-        db.session.add(db_file)
-        db.session.flush()
-
-    directories = os.path.relpath(os.path.dirname(file), archives_location)
-    if directories == ".":
-        directories = ""
-    location = db.session.query(FileLocationModel).filter_by(
-        file_server_directories=directories, filename=filename).first()
-    location_is_new = location is None
-    location_changed = location is not None and location.file_id != db_file.id
-    if location_is_new:
-        location = FileLocationModel(file_server_directories=directories, filename=filename)
-        db.session.add(location)
-    location.file_id = db_file.id
-    location.existence_confirmed = datetime.now()
-    location.hash_confirmed = location.existence_confirmed
+    result = file_locations.write_verified_file(
+        db, file, archives_location, file_hash, file_size)
     db.session.commit()
-    return {"Files Added": int(file_is_new),
-            "File Locations Added": int(location_is_new),
-            "File Locations Updated": int(location_changed),
-            "Files Confirmed": int(not location_is_new)}
+    return {key: value for key, value in result.items()
+            if key not in {'file_id', 'location_id'}}
 
 
 def scrape_file_data_task(archives_location: str, start_location: str, file_server_root_index: int,
@@ -449,9 +390,7 @@ def scrape_location_files_task(scrape_location: str, queue_id: str, recursively:
                 raise ValueError("Scrape location must be inside the archive root")
             if not os.path.isdir(scrape_location):
                 raise FileNotFoundError(f"Scrape location is unavailable: {scrape_location}")
-            query_dirs = os.path.relpath(scrape_location, archive_location)
-            if query_dirs == ".":
-                query_dirs = ""
+            query_dirs = file_locations.directory_from_app_path(scrape_location, archive_location)
             known_paths = set()
             if confirm_data:
                 log["Current Directory"] = query_dirs or "."
@@ -459,15 +398,9 @@ def scrape_location_files_task(scrape_location: str, queue_id: str, recursively:
                 locations = db.session.query(
                     FileLocationModel.id, FileLocationModel.file_id,
                     FileLocationModel.file_server_directories, FileLocationModel.filename,
-                )
-                column = FileLocationModel.file_server_directories
-                if query_dirs:
-                    scope = column == query_dirs
-                    if recursively:
-                        scope = scope | column.startswith(query_dirs + os.sep, autoescape=True)
-                    locations = locations.filter(scope)
-                elif not recursively:
-                    locations = locations.filter((column == "") | column.is_(None))
+                    func.lower(FileLocationModel.file_server_directories).label('directory_key'),
+                    func.lower(FileLocationModel.filename).label('filename_key'),
+                ).filter(file_locations.directory_predicate(query_dirs, recursively))
 
                 # Keyset batches tolerate commits/deletions without holding a
                 # server cursor open or loading every ORM row at once.
@@ -477,7 +410,7 @@ def scrape_location_files_task(scrape_location: str, queue_id: str, recursively:
                         FileLocationModel.id).limit(1000).all()
                     if not batch:
                         break
-                    known_paths.update((row.file_server_directories or "", row.filename) for row in batch)
+                    known_paths.update((row.directory_key or "", row.filename_key) for row in batch)
                     for location in batch:
                         directory = location.file_server_directories or ""
                         relative_path = os.path.join(directory, location.filename)
@@ -502,7 +435,7 @@ def scrape_location_files_task(scrape_location: str, queue_id: str, recursively:
                             log["Last Completed Location ID"] = location.id
                             log["Last Checked File"] = relative_path
                             if not exists:
-                                known_paths.discard((directory, location.filename))
+                                known_paths.discard((location.directory_key or "", location.filename_key))
                         progress.save()
                     last_id = batch[-1].id
 
@@ -515,14 +448,14 @@ def scrape_location_files_task(scrape_location: str, queue_id: str, recursively:
                 directories.sort()
                 if not recursively:
                     directories.clear()
-                directory = os.path.relpath(root, archive_location)
-                if directory == ".":
-                    directory = ""
+                directory = file_locations.directory_from_app_path(root, archive_location)
                 log["Directories Scanned"] += 1
                 log["Current Directory"] = directory or "."
                 log["Current File"] = None
                 log["Current File Started"] = None
                 progress.save(force=True)
+                keys = (file_locations.database_lower(db, [directory, *files])
+                        if confirm_data and known_paths else {})
                 for filename in sorted(files):
                     filepath = os.path.join(root, filename)
                     relative_path = os.path.join(directory, filename)
@@ -533,7 +466,7 @@ def scrape_location_files_task(scrape_location: str, queue_id: str, recursively:
                         log["Files Excluded"] += 1
                         progress.save()
                         continue
-                    if confirm_data and (directory, filename) in known_paths:
+                    if keys and (keys[directory], keys[filename]) in known_paths:
                         log["Files Already Known"] += 1
                         progress.save()
                         continue
