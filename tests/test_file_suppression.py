@@ -100,6 +100,7 @@ def dependent_counts(file_hash):
 
 @pytest.mark.parametrize("restricted", [False, True])
 def test_last_location_cleanup_preserves_only_restricted_identity_and_history(app, restricted):
+    """Verify last-copy cleanup is caller-transactional and retains restricted identity/history."""
     file = add_file(restricted=restricted)
     file_id, file_hash = file.id, file.hash
     add_dependents(file)
@@ -273,6 +274,7 @@ def test_directory_cleanup_preserves_siblings_and_escapes_wildcards(app, directo
 
 
 def test_single_file_cleanup_removes_all_duplicate_index_rows(app):
+    """Verify deletion cleans every legacy duplicate using a deliberately pre-index fixture."""
     # Model metadata now enforces the deployed index. This test exercises
     # historical duplicate cleanup against a deliberately pre-index database.
     db.session.execute(text("DROP INDEX uq_file_locations_path_ci"))
@@ -289,16 +291,6 @@ def test_single_file_cleanup_removes_all_duplicate_index_rows(app):
     assert result["location_entries_effected"] == 2 and result["files_entries_effected"] == 0
     assert FileLocationModel.query.count() == 0
     assert FileModel.query.one().content_restricted_at is not None
-    assert dependent_counts(file.hash) == [0, 0, 0, 0]
-
-
-def test_record_removal_uses_same_retention_policy(app):
-    file = add_file()
-    add_dependents(file)
-    path = str(Path(app.config["ARCHIVES_LOCATION"]) / "A" / "plans.pdf")
-    root_index = len(utils.FileServerUtils.split_path(app.config["ARCHIVES_LOCATION"]))
-    assert server_edit.ServerEdit.record_file_server_file_removal(db, root_index, path) == (True, False)
-    assert server_edit.ServerEdit.record_file_server_file_removal(db, root_index, path) == (False, False)
     assert dependent_counts(file.hash) == [0, 0, 0, 0]
 
 
@@ -325,6 +317,7 @@ def test_move_reconciliation_cleans_missing_source_location(app, restricted):
 
 
 def test_snippet_sql_excludes_restricted_chunks_even_when_ids_are_requested_directly(app):
+    """Verify explicit chunk-ID requests still exclude restricted content from snippet SQL."""
     restricted = add_file()
     public = add_file(restricted=False, content=b"public content", name="public.pdf")
     add_dependents(restricted)

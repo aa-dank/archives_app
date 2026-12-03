@@ -4,8 +4,30 @@ from archives_application import db, login_manager
 from datetime import datetime
 from flask_login import UserMixin
 from pgvector.sqlalchemy import Vector
-from sqlalchemy import Double, func, CheckConstraint, UniqueConstraint, text
-from sqlalchemy.dialects.postgresql import JSONB, UUID as PGUUID
+from sqlalchemy import (
+    CheckConstraint, Double, String, UniqueConstraint, column, func, select, text, true, values,
+)
+from sqlalchemy.dialects.postgresql import JSONB, UUID as PGUUID, insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+
+def _insert(model):
+    """Build a dialect-specific INSERT statement for a mapped model.
+
+    Args:
+        model: SQLAlchemy model class whose table receives the insert.
+
+    Returns:
+        An unexecuted PostgreSQL Insert, or SQLite Insert in offline tests,
+        supporting ON CONFLICT and RETURNING.
+
+    Notes:
+        Requires an active application context and session. Production
+        uses PostgreSQL; SQLite is supported for the local test suite.
+        This helper neither executes SQL nor commits a transaction.
+    """
+    insert = sqlite_insert if db.session.get_bind().dialect.name == "sqlite" else pg_insert
+    return insert(model)
 
 
 @login_manager.user_loader
@@ -120,12 +142,63 @@ class FileModel(db.Model):
         cascade="all, delete-orphan",
     )
 
-    def cleanup_if_unlocated(self):
-        """Clean one unlocated identity, retaining active suppression; never commit.
+    @classmethod
+    def get_or_create(cls, file_hash, size, extension):
+        """Find canonical content by hash, inserting it when absent.
 
-        The caller owns this transaction. App jobs run through a single worker;
-        coordination with concurrent external writers is outside this policy.
-        Explicit child deletes support historical constraints without cascades.
+        Args:
+            file_hash: Content hash already calculated by the caller.
+            size: Observed file size in bytes, used only for a new record.
+            extension: Stored extension for a new record, without a leading dot.
+
+        Returns:
+            A (file, created) pair: the FileModel and a Boolean indicating
+            whether this transaction inserted it. Existing metadata, including
+            active content restrictions, is left unchanged.
+
+        Raises:
+            sqlalchemy.exc.SQLAlchemyError: The write/read fails, or the row
+                that won an insert conflict disappears before it can be read.
+
+        Notes:
+            A competing insert of the same hash is resolved by the existing
+            unique hash index. Requires an application context; never commits.
+            The caller must roll back if an exception escapes.
+        """
+        file = cls.query.filter_by(hash=file_hash).first()
+        if file is not None:
+            return file, False
+        file_id = db.session.execute(
+            _insert(cls).values(hash=file_hash, size=size, extension=extension)
+            .on_conflict_do_nothing(index_elements=[cls.hash]).returning(cls.id)
+        ).scalar_one_or_none()
+        if file_id is not None:
+            file = db.session.get(cls, file_id)
+        else:
+            # Empty RETURNING means another writer inserted this hash first.
+            file = cls.query.filter_by(hash=file_hash).one()
+        return file, file_id is not None
+
+    def cleanup_if_unlocated(self):
+        """Clean up content that has no remaining indexed locations.
+
+        Returns:
+            A dictionary with Boolean file_removed and restricted_file_retained
+            flags. Both are false if the record is absent or still located.
+
+        Raises:
+            sqlalchemy.exc.SQLAlchemyError: Cleanup fails. The caller must
+                roll back the surrounding location/content transaction.
+
+        Notes:
+            Delete derived text, chunks, dates, and failure records in foreign
+            key order. An actively restricted FileModel and its archive-event
+            links survive; an unrestricted FileModel is removed and its
+            archive-event file IDs are cleared. Refresh the restriction flag
+            from the database before deciding. This method does not commit.
+
+            This is the application's single-worker lifecycle policy; it does
+            not coordinate concurrent external filesystem/database writers.
         """
         outcome = {"file_removed": False, "restricted_file_retained": False}
         # Refresh a previously loaded identity so a completed SQL flag change
@@ -153,6 +226,7 @@ class FileModel(db.Model):
 
 
 class FileLocationModel(db.Model):
+    """Archive path identity and lifecycle; callers own transactions and file I/O."""
 
     __tablename__ = "file_locations"
     __table_args__ = (
@@ -178,11 +252,283 @@ class FileLocationModel(db.Model):
     existence_confirmed = db.Column("existence_confirmed", db.DateTime)
     hash_confirmed = db.Column("hash_confirmed", db.DateTime)
 
-    def remove_from_db(self):
-        """Remove this location and clean its parent atomically, without commit.
+    @staticmethod
+    def normalize_directory(directory):
+        """Normalize the spelling of an archive-relative directory.
 
-        Repeated removal is a no-op. Flush the removal before checking whether
-        the parent still has any indexed copies.
+        Args:
+            directory: Relative directory string; an empty string identifies
+                the archive root. Backslashes, repeated separators, and dot
+                components are accepted and normalized to forward slashes.
+
+        Returns:
+            A relative directory string preserving capitalization, punctuation,
+            and meaningful spaces. The root is represented by an empty string.
+
+        Raises:
+            ValueError: The value is not a string, contains NUL or '..', or
+                uses absolute/drive-qualified path syntax.
+
+        Notes:
+            This performs no filesystem I/O and does not lowercase the value.
+            Case-insensitive identity is enforced separately by the index.
+        """
+        if not isinstance(directory, str) or "\0" in directory:
+            raise ValueError("A non-NULL relative archive directory is required.")
+        directory = directory.replace("\\", "/")
+        if directory.startswith("/") or ":" in directory:
+            raise ValueError("Archive directories must be relative to the archive root.")
+        parts = directory.split("/")
+        if ".." in parts:
+            raise ValueError("Archive directories must not contain '..'.")
+        return "/".join(part for part in parts if part not in {"", "."})
+
+    @staticmethod
+    def validate_filename(filename):
+        """Validate one archive filename without changing its spelling.
+
+        Args:
+            filename: Nonempty filename string, separate from its directory.
+
+        Returns:
+            The original filename, including its capitalization and spaces.
+
+        Raises:
+            ValueError: The value is not a string, is empty, is '.' or '..',
+                or contains a slash, backslash, NUL, or colon.
+
+        Notes:
+            This checks the app's storage contract, not every Windows naming
+            restriction, and does not test whether the file exists.
+        """
+        if (not isinstance(filename, str) or filename in {"", ".", ".."}
+                or any(char in filename for char in "\\/\0:")):
+            raise ValueError("A nonempty filename without path separators is required.")
+        return filename
+
+    @classmethod
+    def path_filter(cls, directory, filename):
+        """Build an exact case-insensitive directory/filename predicate.
+
+        Args:
+            directory: Canonical archive-relative directory, or '' for root.
+            filename: Filename component, without directory separators.
+
+        Returns:
+            A SQLAlchemy Boolean SQL expression suitable for Query.filter()
+            or Select.where(); constructing it does not execute a query.
+
+        Notes:
+            Database lower() is applied to both stored and bound values to
+            match uq_file_locations_path_ci. No separator normalization or
+            NULL-to-root conversion is performed by this identity predicate.
+        """
+        directory_matches = func.lower(cls.file_server_directories) == func.lower(directory)
+        filename_matches = func.lower(cls.filename) == func.lower(filename)
+        return directory_matches & filename_matches
+
+    @classmethod
+    def directory_filter(cls, directory, recursively=True):
+        """Build a case-insensitive directory or subtree predicate.
+
+        Args:
+            directory: Canonical archive-relative directory; '' means root.
+            recursively: Include descendants when true; otherwise match only
+                locations directly in the supplied directory.
+
+        Returns:
+            An unexecuted SQLAlchemy Boolean SQL expression. A recursive root
+            selects all locations; a nonrecursive root includes both '' and
+            legacy NULL root-directory records.
+
+        Notes:
+            Descendant matching requires a slash boundary, so A does not
+            match A2. SQL LIKE wildcard characters in directory names are
+            escaped before lower() is applied. Comparisons use database case
+            rules and do not change the stored directory spelling.
+        """
+        if not directory:
+            if recursively:
+                return true()
+            # NULL is accepted only for legacy root-directory reads, not new writes.
+            return (cls.file_server_directories == "") | cls.file_server_directories.is_(None)
+        directory_column = func.lower(cls.file_server_directories)
+        exact = directory_column == func.lower(directory)
+        if not recursively:
+            return exact
+        # Escape literal wildcard characters; only the final '%' means descendants.
+        escaped = directory.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        return exact | directory_column.like(func.lower(escaped + "/%"), escape="\\")
+
+    @classmethod
+    def indexed_filenames(cls, directory, filenames):
+        """Find which supplied filenames are already indexed in a directory.
+
+        Args:
+            directory: Canonical archive-relative directory; '' means root.
+            filenames: Sliceable sequence of candidate filename strings, such
+                as the files returned for one directory by os.walk().
+
+        Returns:
+            A set of matching candidate strings in their original supplied
+            spelling. An empty input produces an empty set without querying.
+
+        Raises:
+            sqlalchemy.exc.SQLAlchemyError: A discovery query fails.
+
+        Notes:
+            Bounded VALUES batches form a temporary SQL input relation. An
+            EXISTS subquery compares each candidate against indexed locations
+            using database lower() on both sides. Returning candidate spellings
+            lets Python test set membership without reproducing database case
+            rules. No filesystem reads, mutations, or commits are performed.
+        """
+        indexed = set()
+        # Bound the VALUES parameters for large directories and SQLite fixtures.
+        for start in range(0, len(filenames), 500):
+            # SQL treats these tuples as a one-column table of supplied spellings.
+            candidates = values(column("filename", String)).data(
+                [(name,) for name in filenames[start:start + 500]]).cte("candidates")
+            match = select(cls.id).where(
+                cls.directory_filter(directory, recursively=False),
+                func.lower(cls.filename) == func.lower(candidates.c.filename),
+            ).exists()
+            indexed.update(db.session.scalars(select(candidates.c.filename).where(match)))
+        return indexed
+
+    @classmethod
+    def record_verified(cls, directory, filename, file_hash, file_size, *, cleanup_displaced=False):
+        """Record verified content at a path, preserving an existing location ID.
+
+        Args:
+            directory: Archive-relative directory, normalized before storage.
+            filename: Filename component whose spelling should be recorded.
+            file_hash: Content hash already verified by the caller.
+            file_size: Verified file size in bytes, used for new content.
+            cleanup_displaced: Clean the previous content record if replacing
+                its last location. Queued indexing enables this retention-aware
+                cleanup; daily scraping leaves historical content records.
+
+        Returns:
+            A dictionary containing file_id, location_id, and integer counters
+            Files Added, File Locations Added, File Locations Updated, and
+            Files Confirmed. Files Confirmed counts an existing location even
+            when its content association changes.
+
+        Raises:
+            ValueError: Directory or filename validation fails.
+            sqlalchemy.exc.SQLAlchemyError: A query/write fails, including
+                disappearance of a row that won a competing insert.
+
+        Notes:
+            The caller hashes the file, enters the app context, and owns commit
+            and rollback. Insert-if-absent uses the exact expression conflict
+            target, then locks and updates an existing row. A conflict therefore
+            preserves the observation rather than silently dropping it. Both
+            verification timestamps are refreshed, and stored spelling is
+            updated without changing the location ID. No automatic retries or
+            filesystem I/O are performed here.
+        """
+        directory = cls.normalize_directory(directory)
+        filename = cls.validate_filename(filename)
+        extension = filename.split(".")[-1].lower()
+        file, file_added = FileModel.get_or_create(file_hash, file_size, extension)
+        # Refresh any cached ORM state and hold the existing row until commit/rollback.
+        query = (
+            cls.query.filter(cls.path_filter(directory, filename))
+            .populate_existing()
+            .with_for_update()
+        )
+        location = query.first()
+        now = datetime.now()
+        location_added = False
+        if location is None:
+            # Infer the expression index; its name is not an ON CONSTRAINT target.
+            location_id = db.session.execute(
+                _insert(cls).values(file_id=file.id, file_server_directories=directory,
+                                    filename=filename, existence_confirmed=now, hash_confirmed=now)
+                .on_conflict_do_nothing(index_elements=[func.lower(cls.file_server_directories),
+                                                       func.lower(cls.filename)]).returning(cls.id)
+            ).scalar_one_or_none()
+            location_added = location_id is not None
+            if location_added:
+                location = db.session.get(cls, location_id)
+            else:
+                # Another writer won the insert. Lock its row and apply our observation.
+                location = query.one()
+        previous_file_id = location.file_id
+        changed = previous_file_id != file.id
+        location.file_id = file.id
+        location.file_server_directories = directory
+        location.filename = filename
+        location.existence_confirmed = location.hash_confirmed = now
+        # Cleanup must see the new association before asking if old content is unlocated.
+        db.session.flush()
+        if changed and cleanup_displaced:
+            previous = db.session.get(FileModel, previous_file_id)
+            if previous is not None:
+                previous.cleanup_if_unlocated()
+        return {"file_id": file.id, "location_id": location.id,
+                "Files Added": int(file_added), "File Locations Added": int(location_added),
+                "File Locations Updated": int(changed), "Files Confirmed": int(not location_added)}
+
+    def relocate_to(self, directory, filename):
+        """Reconcile a completed filesystem edit while retaining this location ID.
+
+        Args:
+            directory: New archive-relative directory, normalized for storage.
+            filename: New filename component, preserving its supplied spelling.
+
+        Returns:
+            Integer location_entries_effected and files_entries_effected
+            counters. The location count includes this update plus any distinct
+            destination removed; the file count reflects destination cleanup.
+
+        Raises:
+            ValueError: The new path components are invalid.
+            sqlalchemy.exc.SQLAlchemyError: Refresh, cleanup, or update fails,
+                including a concurrent uniqueness conflict or missing source.
+
+        Notes:
+            Refresh and lock this row, then remove any distinct indexed
+            destination under the existing retention policy. Excluding this
+            row's ID makes a case-only rename an in-place spelling update.
+            Refresh existence_confirmed to reconciliation time while leaving
+            hash_confirmed unchanged; this method does not hash/stat the file.
+            The caller must commit, or roll back cleanup and update together
+            on failure. No automatic retries are performed.
+        """
+        cls = type(self)
+        directory = cls.normalize_directory(directory)
+        filename = cls.validate_filename(filename)
+        db.session.refresh(self, with_for_update=True)
+        # A case-only rename matches this same path: never delete the source itself.
+        destination = cls.query.filter(
+            cls.path_filter(directory, filename), cls.id != self.id,
+        ).with_for_update().first()
+        removed = destination.remove_from_db() if destination is not None else {}
+        self.file_server_directories, self.filename = directory, filename
+        self.existence_confirmed = datetime.now()
+        db.session.flush()
+        return {"location_entries_effected": 1 + int(removed.get("location_removed", False)),
+                "files_entries_effected": int(removed.get("file_removed", False))}
+
+    def remove_from_db(self):
+        """Remove this location and clean its parent under the retention policy.
+
+        Returns:
+            A dictionary of Boolean location_removed, file_removed, and
+            restricted_file_retained flags. Repeated removal returns all false.
+
+        Raises:
+            sqlalchemy.exc.SQLAlchemyError: Deletion or dependent cleanup
+                fails; the caller must roll back the entire transaction.
+
+        Notes:
+            Flush location deletion before checking for other copies. Only an
+            unlocated parent is eligible for FileModel.cleanup_if_unlocated().
+            This method requires an app context and never commits, keeping
+            location deletion, text cleanup, and archive-history changes atomic.
         """
         outcome = {"location_removed": False, "file_removed": False,
                    "restricted_file_retained": False}

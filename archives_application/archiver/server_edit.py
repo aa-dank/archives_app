@@ -6,10 +6,10 @@ import flask
 import flask_sqlalchemy
 import os
 import shutil
-from sqlalchemy import func
+from sqlalchemy import func, select
 from typing import List, Callable
 from archives_application import create_app, utils
-from archives_application.archiver import archiver_tasks, file_locations
+from archives_application.archiver import archiver_tasks
 from archives_application.models import FileLocationModel, FileModel
 # Create the app context so that tasks can access app extensions even though
 # they are not running in the main thread.
@@ -17,16 +17,29 @@ app = create_app()
 
 
 def directory_contents_quantities(dir_path: str, server_location: str, db: flask_sqlalchemy.SQLAlchemy):
+    """Count indexed files and bytes in an archive directory subtree.
+
+    Args:
+        dir_path: App-visible directory whose contents are being estimated.
+        server_location: App-visible archive root for relative conversion.
+        db: SQLAlchemy extension used for the aggregate query.
+
+    Returns:
+        A (file_count, total_bytes) tuple of integers, using zero for an
+        empty aggregate. Counts describe indexed locations, not a live scan.
+
+    Raises:
+        ValueError: Directory conversion fails or escapes the archive root.
+        sqlalchemy.exc.SQLAlchemyError: The aggregate query fails.
+
+    Notes:
+        Requires an app context; does not commit. Case-insensitive directory
+        boundaries and literal wildcard escaping match reconciliation, so
+        operation limits are estimated against the same indexed scope.
     """
-    Sends a query to the database to get the number of files and the amount of data that will be effected in
-    a given directory.
-    :param dir_path: path to the directory
-    :param server_location: root directory of the file server
-    :param db: SQLAlchemy database object (flask.current_app.extensions['sqlalchemy'])
-    """
-    dir_query_str = file_locations.directory_from_app_path(dir_path, server_location)
+    dir_query_str = utils.FileServerUtils.app_path_to_db_dir(dir_path, server_location)[0]
     file_location_entries = db.session.query(FileLocationModel) \
-        .filter(file_locations.directory_predicate(dir_query_str)) \
+        .filter(FileLocationModel.directory_filter(dir_query_str)) \
         .join(FileModel, FileLocationModel.file_id == FileModel.id) \
         .with_entities(func.count(FileLocationModel.id).label('count'), func.sum(FileModel.size).label('total_size')) \
         .one()
@@ -51,13 +64,28 @@ class ServerEdit:
     """
     
     def __init__(self, server_location, change_type, exclusion_functions: List[Callable[[str], bool]] = [], new_path: str=None, old_path: str=None):
-        """
-        Initializes a ServerEdit object with the specified server location, change type, exclusion functions, new path, and old path.
-        :param server_location: The root directory of the file server.
-        :param change_type: The type of change to be executed (DELETE, RENAME, MOVE, CREATE).
-        :param exclusion_functions: A list of functions that take a file path as input and return True if the file should be excluded from the change, False otherwise.
-        :param new_path: The new path for the asset being changed (default is None).
-        :param old_path: The old path for the asset being changed (default is None).
+        """Prepare and validate a server edit without performing the edit.
+
+        Args:
+            server_location: App-visible archive root used for operation limits.
+            change_type: DELETE, RENAME, MOVE, or CREATE, ignoring letter case.
+            exclusion_functions: File-path predicates that return true when a
+                discovered file should be excluded from indexing.
+            new_path: Optional user-facing destination; MOVE supplies a parent
+                directory, while RENAME supplies the final new asset path.
+            old_path: Optional user-facing source file/directory path.
+
+        Raises:
+            ServerEditPathNotFoundError: A supplied source does not exist.
+            Exception: Path conversion fails, the archive root is selected as
+                source, or rename parent/destination validation fails.
+
+        Notes:
+            Requires the Flask app context. Converts user paths to app paths,
+            reads source filesystem state, and initializes audit/quantity fields.
+            Rename validation uses database case rules and permits an existing
+            destination only when it identifies the same filesystem object.
+            Filesystem mutation and reconciliation enqueueing happen in execute().
         """
         self.server_location = server_location
         self.change_type = change_type
@@ -90,9 +118,9 @@ class ServerEdit:
             # ...make sure that the old and new paths have the same parent directory
             old_parent_dir = os.path.dirname(self.old_path)
             new_parent_dir = os.path.dirname(self.new_path)
-            keys = file_locations.database_lower(flask.current_app.extensions['sqlalchemy'],
-                                                  [old_parent_dir, new_parent_dir])
-            if keys[old_parent_dir] != keys[new_parent_dir]:
+            same_parent = flask.current_app.extensions['sqlalchemy'].session.scalar(
+                select(func.lower(old_parent_dir) == func.lower(new_parent_dir)))
+            if not same_parent:
                 raise Exception(f"Attempt at renaming paths failed. Parent directories are not the same: \n {self.new_path}\n{self.old_path}")
             
             # ...determine if new path already exists
@@ -140,19 +168,6 @@ class ServerEdit:
         return '.'.join(filename_parts[:-1]) + unique_suffix + '.' + filename_parts[-1]
 
     @staticmethod
-    def _safe_path_join(path_list):
-        """
-        Safely joins a list of path components into a single path string.
-        Returns an empty string if the path list is empty or None.
-        
-        :param path_list: List of path components to join
-        :type path_list: list
-        :return: Joined path string or empty string if list is empty
-        :rtype: str
-        """
-        return os.path.join(*path_list) if path_list else ""
-
-    @staticmethod
     def estimate_timeout_seconds(change_type: str, is_file: bool, files_effected: int,
                                 timeout_floor: int = 1200, timeout_ceiling: int = 14400):
         """
@@ -174,24 +189,32 @@ class ServerEdit:
         return max(timeout_floor, min(derived_timeout, timeout_ceiling))
 
     def execute(self, files_limit = 500, effected_data_limit=500000000, timeout=None):
-        """
-        This function executes the server change that was specified during the creation of the ServerEdit object. The change can be of the following types:
+        """Perform the prepared filesystem edit and enqueue database reconciliation.
 
-        DELETE: deletes a file or directory at the specified old path.
-        RENAME: renames a file or directory at the specified old path to the specified new path.
-        MOVE: moves a file or directory at the specified old path to the specified new path.
-        CREATE: creates a new file or directory at the specified new path.
-        The function takes two optional parameters, files_limit and effected_data_limit, which sets limits for the number of files and the amount of data affected by the change, respectively. If either of these limits is breached during the execution of the change, an exception is raised.
+        Args:
+            files_limit: Maximum indexed file count for bounded operations;
+                None disables this limit.
+            effected_data_limit: Maximum affected bytes; None disables the limit.
+            timeout: Explicit reconciliation timeout in seconds. None uses the
+                existing estimate based on operation type and affected quantity.
 
-        The function returns True if the change is successfully executed, False otherwise.
+        Returns:
+            A result dictionary including change_executed and, when applicable,
+            reconciliation job metadata. Successful CREATE and no-op RENAME
+            operations need no reconciliation job. This method does not return
+            a success Boolean or wait for queued reconciliation to finish.
 
-        :param files_limit: Maximum number of files that can be affected by the change (default is 500).
-        :type files_limit: int
-        :param effected_data_limit: Maximum amount of data that can be affected by the change (default is 50,000,000).
-        :type effected_data_limit: int
-        :param timeout: Optional explicit timeout override in seconds.
-        :return: Dictionary containing the results of the enqueuing task.
-        :rtype: dict
+        Raises:
+            Exception: Operation limits, collisions, path rules, permissions,
+                filesystem changes, or enqueueing fail. Rename/move failures
+                are wrapped with their operation-specific diagnostic messages.
+
+        Notes:
+            Requires an app context and a validated ServerEdit. Physical changes
+            precede asynchronous database reconciliation. Directory operations
+            check quantities first. Case-only renames may address the source
+            itself; other existing rename destinations are rejected. New moves
+            retain their actual destination for the queued reconciliation job.
         """
 
         def on_rmtree_error(func, path, exc_info):
@@ -343,10 +366,10 @@ class ServerEdit:
                     self._check_against_limits(files_limit, effected_data_limit)
 
                     # cannot move a directory within itself
-                    keys = file_locations.database_lower(flask.current_app.extensions['sqlalchemy'],
-                                                          [self.old_path, self.new_path])
-                    if (keys[self.new_path] == keys[self.old_path]
-                            or keys[self.new_path].startswith(keys[self.old_path].rstrip(os.sep) + os.sep)):
+                    old_path, new_path = flask.current_app.extensions['sqlalchemy'].session.execute(
+                        select(func.lower(self.old_path), func.lower(self.new_path))).one()
+                    # Require a component boundary: A2 is not a child of A.
+                    if new_path == old_path or new_path.startswith(old_path.rstrip(os.sep) + os.sep):
                         raise Exception(
                             f"Cannot move a directory within itself.\nOld path: {self.old_path}\nNew path: {self.new_path}")
 
@@ -400,30 +423,27 @@ class ServerEdit:
                                                                                db=db)
         return self.files_effected, self.data_effected
 
-    @staticmethod
-    def record_file_server_file_removal(db, root_index, file_path):
-        """
-        Remove a location and clean its parent, retaining active suppression.
-        :param db: SQLAlchemy database object
-        :param root_index: index of the server share directory in the file path
-        :param file_path: path to the file
-        """
-
-        parts = utils.FileServerUtils.split_path(file_path)[root_index:]
-        directory = file_locations.canonical_directory('/'.join(parts[:-1]))
-        filename = file_locations.validate_filename(parts[-1])
-        locations = db.session.query(FileLocationModel).filter(
-            file_locations.location_predicate(directory, filename)).all()
-        location_removed = file_removed = False
-        for location in locations:
-            outcome = location.remove_from_db()
-            location_removed |= outcome['location_removed']
-            file_removed |= outcome['file_removed']
-        db.session.commit()
-        return location_removed, file_removed
-
     def add_deletion_to_db_task(self, queue_id):
-        """Reconcile a physical deletion, committing each complete location cleanup."""
+        """Reconcile a completed physical deletion against indexed locations.
+
+        Args:
+            queue_id: Existing WorkerTaskModel task ID for this deletion job.
+
+        Returns:
+            Task details containing the source path, task ID, and committed
+            location_entries_effected/files_entries_effected counters.
+
+        Raises:
+            Exception: Selection, cleanup, commit, or progress persistence fails;
+                pending work is rolled back and failed task status is recorded.
+
+        Notes:
+            Enters the worker app context. Selects the exact normalized file or
+            boundary-safe directory subtree, including any legacy duplicate
+            matches. Each location removal and retention-aware parent cleanup
+            commits together; earlier completed removals survive a later failure.
+            Performs no filesystem deletion itself.
+        """
         with app.app_context():
             db = flask.current_app.extensions['sqlalchemy']
             utils.RQTaskUtils.initiate_task_subroutine(q_id=queue_id, sql_db=db)
@@ -438,11 +458,11 @@ class ServerEdit:
                 archive_root = flask.current_app.config['ARCHIVES_LOCATION']
                 locations = db.session.query(FileLocationModel)
                 if self.is_file:
-                    directory, filename = file_locations.location_from_app_path(self.old_path, archive_root)
-                    locations = locations.filter(file_locations.location_predicate(directory, filename))
+                    directory, filename = utils.FileServerUtils.app_path_to_db_location(self.old_path, archive_root)
+                    locations = locations.filter(FileLocationModel.path_filter(directory, filename))
                 else:
-                    directory = file_locations.directory_from_app_path(self.old_path, archive_root)
-                    locations = locations.filter(file_locations.directory_predicate(directory))
+                    directory = utils.FileServerUtils.app_path_to_db_dir(self.old_path, archive_root)[0]
+                    locations = locations.filter(FileLocationModel.directory_filter(directory))
 
                 # More than one indexed row can refer to a deleted path. Apply
                 # the same cleanup to every match, for files and directories.
@@ -461,20 +481,92 @@ class ServerEdit:
     
 
     def _rename_targets_source(self):
-        """Allow an existing destination only for the same case-insensitive path."""
+        """Check whether an existing rename destination is the source itself.
+
+        Returns:
+            True when the two paths compare equal under database lower() and
+            os.path.samefile() identifies the same filesystem object; otherwise
+            false. This check permits capitalization-only rename targets.
+
+        Raises:
+            OSError: Source/destination metadata cannot be read.
+            sqlalchemy.exc.SQLAlchemyError: The case comparison query fails.
+
+        Notes:
+            Requires the caller's app context and existing old_path/new_path.
+            This reads filesystem metadata but performs no mutation or commit.
+        """
         db = flask.current_app.extensions['sqlalchemy']
-        keys = file_locations.database_lower(db, [self.old_path, self.new_path])
-        return (keys[self.old_path] == keys[self.new_path]
-                and os.path.samefile(self.old_path, self.new_path))
+        same_path = db.session.scalar(select(func.lower(self.old_path) == func.lower(self.new_path)))
+        return same_path and os.path.samefile(self.old_path, self.new_path)
 
     def add_renaming_to_db_task(self, queue_id):
+        """Reconcile this completed rename using the shared relocation workflow.
+
+        Args:
+            queue_id: Existing WorkerTaskModel task ID for the rename job.
+
+        Returns:
+            Relocation task details and committed location/file counters.
+
+        Raises:
+            Exception: Reconciliation fails; the shared workflow rolls back
+                pending work, records failed status, and propagates the error.
+
+        Notes:
+            Delegates app-context and transaction handling to
+            _reconcile_relocation(). No filesystem rename is performed here.
+        """
         return self._reconcile_relocation(queue_id, moving=False)
 
     def add_move_to_db_task(self, queue_id):
+        """Reconcile this completed move using the shared relocation workflow.
+
+        Args:
+            queue_id: Existing WorkerTaskModel task ID for the move job.
+
+        Returns:
+            Relocation task details and committed location/file counters.
+
+        Raises:
+            Exception: Reconciliation fails; pending work is rolled back,
+                failed status is recorded, and the error propagates.
+
+        Notes:
+            Delegates app-context/transaction handling to _reconcile_relocation().
+            Missing source index rows can trigger verified fallback indexing;
+            moved directories can enqueue indexing for undiscovered files.
+        """
         return self._reconcile_relocation(queue_id, moving=True)
 
     def _reconcile_relocation(self, queue_id, *, moving):
-        """Reconcile a completed edit using normalized identity and atomic cleanup."""
+        """Update indexed locations after a physical rename or move.
+
+        Args:
+            queue_id: Existing WorkerTaskModel task ID for status reporting.
+            moving: True for MOVE, enabling missing-path cleanup, verified
+                fallback indexing, and discovery of unindexed destination files.
+                False handles RENAME without a destination filesystem walk.
+
+        Returns:
+            Task ID, source/destination paths, is_file, and committed
+            location_entries_effected/files_entries_effected counters.
+
+        Raises:
+            ValueError: A relative path or location component is invalid.
+            FileNotFoundError: A file needed for move fallback indexing is absent.
+            Exception: Database work, filesystem inspection, hashing, or queue
+                operations fail; pending work is rolled back, failed task status
+                is recorded, and the exception propagates without automatic retry.
+
+        Notes:
+            Enters the worker app context. Location changes and any displaced
+            content cleanup commit together per file. Case-only changes retain
+            source IDs and hash timestamps. Older queued directory moves may
+            store a parent destination; newer jobs carry the exact final path.
+            Existing exclusions apply to fallback/discovery. Earlier commits
+            remain durable if a later location or child enqueue fails.
+        """
         with app.app_context():
             db = flask.current_app.extensions['sqlalchemy']
             log = {'task_id': queue_id, 'old_path': self.old_path, 'new_path': self.new_path,
@@ -483,26 +575,26 @@ class ServerEdit:
             try:
                 archive_root = flask.current_app.config['ARCHIVES_LOCATION']
                 if self.is_file:
-                    old_directory, old_filename = file_locations.location_from_app_path(self.old_path, archive_root)
-                    directory, filename = file_locations.location_from_app_path(self.new_path, archive_root)
+                    old_directory, old_filename = utils.FileServerUtils.app_path_to_db_location(self.old_path, archive_root)
+                    directory, filename = utils.FileServerUtils.app_path_to_db_location(self.new_path, archive_root)
                     source = db.session.query(FileLocationModel).filter(
-                        file_locations.location_predicate(old_directory, old_filename)).first()
+                        FileLocationModel.path_filter(old_directory, old_filename)).first()
                     if source is not None:
-                        changes = file_locations.relocate_location(db, source.id, directory, filename)
+                        changes = source.relocate_to(directory, filename)
                         db.session.commit()
                         for key, increment in changes.items():
                             log[key] += increment
                     elif moving and not any(exclude(self.new_path) for exclude in self.exclusion_functions):
                         if not os.path.isfile(self.new_path):
                             raise FileNotFoundError(f'File does not exist at new path: {self.new_path}')
-                        result = file_locations.write_verified_file(
-                            db, self.new_path, archive_root, utils.FilesUtils.get_hash(self.new_path),
+                        result = FileLocationModel.record_verified(
+                            directory, filename, utils.FilesUtils.get_hash(self.new_path),
                             os.path.getsize(self.new_path), cleanup_displaced=True)
                         db.session.commit()
                         log['location_entries_effected'] += 1
                         log['files_entries_effected'] += result['Files Added']
                 else:
-                    old_directory = file_locations.directory_from_app_path(self.old_path, archive_root)
+                    old_directory = utils.FileServerUtils.app_path_to_db_dir(self.old_path, archive_root)[0]
                     # New jobs retain the exact moved directory. Historical jobs
                     # carry its destination parent (or a suffixed destination).
                     destination = self.new_path
@@ -510,18 +602,23 @@ class ServerEdit:
                         if hasattr(self, '_moved_directory_path'):
                             destination = self._moved_directory_path
                         elif not os.path.basename(destination).startswith(os.path.basename(self.old_path) + '_('):
+                            # Older ordinary jobs stored the destination parent;
+                            # older collision jobs stored the final suffixed name.
                             destination = os.path.join(destination, os.path.basename(self.old_path))
-                    new_directory = file_locations.directory_from_app_path(destination, archive_root)
+                    new_directory = utils.FileServerUtils.app_path_to_db_dir(destination, archive_root)[0]
                     old_depth = len(old_directory.split('/')) if old_directory else 0
+                    # Scalar snapshots remain usable across each location's commit.
                     snapshots = db.session.query(
                         FileLocationModel.id, FileLocationModel.file_server_directories,
                         FileLocationModel.filename,
-                    ).filter(file_locations.directory_predicate(old_directory)).all()
+                    ).filter(FileLocationModel.directory_filter(old_directory)).all()
                     for snapshot in snapshots:
                         source = db.session.get(FileLocationModel, snapshot.id)
                         if source is None:
                             continue
-                        suffix = file_locations.canonical_directory(snapshot.file_server_directories).split('/')[old_depth:]
+                        # Replace only the old prefix: A/B/child -> X/Y/child.
+                        stored_directory = FileLocationModel.normalize_directory(snapshot.file_server_directories)
+                        suffix = stored_directory.split('/')[old_depth:]
                         directory = '/'.join([part for part in [new_directory, *suffix] if part])
                         actual_path = os.path.join(archive_root, directory, snapshot.filename)
                         if moving and not os.path.exists(actual_path):
@@ -529,19 +626,19 @@ class ServerEdit:
                             changes = {'location_entries_effected': int(outcome['location_removed']),
                                        'files_entries_effected': int(outcome['file_removed'])}
                         else:
-                            changes = file_locations.relocate_location(db, source.id, directory, snapshot.filename)
+                            changes = source.relocate_to(directory, snapshot.filename)
                         db.session.commit()
                         for key, increment in changes.items():
                             log[key] += increment
                     if moving:
                         for root, _, files in os.walk(destination):
-                            directory = file_locations.directory_from_app_path(root, archive_root)
+                            directory = utils.FileServerUtils.app_path_to_db_dir(root, archive_root)[0]
                             for filename in files:
                                 path = os.path.join(root, filename)
                                 if any(exclude(path) for exclude in self.exclusion_functions):
                                     continue
                                 indexed = db.session.query(FileLocationModel.id).filter(
-                                    file_locations.location_predicate(directory, filename)).first()
+                                    FileLocationModel.path_filter(directory, filename)).first()
                                 if indexed is None:
                                     utils.RQTaskUtils.enqueue_new_task(
                                         db=db, enqueued_function=archiver_tasks.add_file_to_db_task,

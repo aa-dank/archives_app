@@ -23,7 +23,7 @@ from sqlalchemy import select
 from sqlalchemy.sql.expression import func
 from typing import Union, List, Dict
 
-from archives_application.models import WorkerTaskModel, UserModel
+from archives_application.models import WorkerTaskModel, UserModel, FileLocationModel
 
 
 class RequestParameterValidationError(ValueError):
@@ -483,25 +483,64 @@ class FileServerUtils:
 
     @staticmethod
     def app_path_to_db_dir(app_path: str, archives_location: str) -> tuple[str, str]:
-        """
-        Convert an app/server filesystem path into a database directory prefix and normalized prefix with trailing slash.
+        """Convert an app filesystem path into canonical database directory prefixes.
 
-        Used internally to convert between mounted filesystem paths (e.g., /mnt/n/PPDO/Records)
-        and database-stored relative paths (e.g., PPDO/Records).
+        Args:
+            app_path: String or path-like path beneath the configured archive
+                root. Callers convert user-facing Windows paths before this step.
+            archives_location: App-visible archive root, including the exact
+                Linux mount-prefix spelling when running on Linux.
 
-        :param app_path: The absolute filesystem path under the archives root.
-        :param archives_location: The archives root mount point or server path.
-        :return: A tuple of (db_dir, db_dir_norm) where:
-            - db_dir is the relative path with forward slashes (e.g., "PPDO/Records")
-            - db_dir_norm is db_dir with a trailing slash if non-empty (e.g., "PPDO/Records/")
+        Returns:
+            A (directory, descendant_prefix) tuple using forward slashes. The
+            second value adds a trailing slash for non-root directories; both
+            values are '' at the archive root. Case and meaningful spaces remain.
+
+        Raises:
+            ValueError: The raw path contains '..', falls outside the archive
+                root, or cannot be represented as an archive-relative directory.
+            TypeError: A supplied value is not a supported string/path-like path.
+
+        Notes:
+            Validation is lexical: this performs no filesystem I/O and does not
+            resolve symlinks. Only the relative suffix is normalized; the Linux
+            mount prefix is not lowercased or rewritten.
         """
-        rel_path = os.path.relpath(app_path, archives_location)
-        if rel_path in ['.', './']:
-            db_dir = ''
-        else:
-            db_dir = rel_path.replace(os.sep, '/').strip('/')
-        db_dir_norm = f"{db_dir}/" if db_dir else ''
-        return db_dir, db_dir_norm
+        path = os.fspath(app_path)
+        if ".." in path.replace("\\", "/").split("/"):
+            raise ValueError("Archive paths must not contain '..'.")
+        root = os.path.abspath(archives_location)
+        absolute = os.path.abspath(path)
+        # commonpath checks components: '/archive-other' is not inside '/archive'.
+        if os.path.commonpath([root, absolute]) != root:
+            raise ValueError("Path is outside the archive root.")
+        db_dir = FileLocationModel.normalize_directory(os.path.relpath(absolute, root))
+        return db_dir, f"{db_dir}/" if db_dir else ''
+
+    @staticmethod
+    def app_path_to_db_location(app_path, archives_location):
+        """Convert an app file path into validated location column values.
+
+        Args:
+            app_path: String or path-like full app path identifying a file.
+            archives_location: App-visible archive root for directory conversion.
+
+        Returns:
+            A (directory, filename) tuple preserving supplied capitalization.
+            Directory uses forward slashes and is '' for a root-level file.
+
+        Raises:
+            ValueError: Filename validation or parent-directory validation fails.
+            TypeError: A supplied value is not a supported string/path-like path.
+
+        Notes:
+            Validate the raw basename before converting its parent so a trailing
+            separator or '.' cannot become a different filename during path
+            normalization. This performs no filesystem I/O or database writes.
+        """
+        filename = FileLocationModel.validate_filename(os.path.basename(app_path))
+        directory, _ = FileServerUtils.app_path_to_db_dir(os.path.dirname(app_path), archives_location)
+        return directory, filename
 
     @staticmethod
     def path_to_project_dir(project_number: Union[int, str], archives_location: str, create_new_project_dir: bool = False):

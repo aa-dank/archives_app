@@ -444,9 +444,9 @@ Paths below are relative to `archives_application/` in `archives_app`.
 
 | Repository/component | Required work |
 | --- | --- |
-| Archives App: `models.py` | Add `FileLocationModel.remove_from_db()` and `FileModel.cleanup_if_unlocated()`; centralize restriction retention, dependent cleanup, archive-event unlinking, and outcomes without committing. |
-| Archives App: `archiver/archiver_tasks.py` | Call the location removal method in `_confirm_file_location` and displaced-location replacement in `add_file_to_db_task`; preserve hash reuse and historical-row policy in `_persist_scraped_file`. |
-| Archives App: `archiver/server_edit.py` | Call the location removal method in `record_file_server_file_removal`, both branches of `add_deletion_to_db_task`, and move reconciliation's direct location-deletion paths. |
+| Archives App: `models.py` | `FileLocationModel.record_verified()`, `relocate_to()`, and `remove_from_db()` own location writes and lifecycle; `FileModel.get_or_create()` and `cleanup_if_unlocated()` preserve hash identity, restriction retention, dependent cleanup, and archive-event policy without committing. |
+| Archives App: `archiver/archiver_tasks.py` | Use `record_verified()` for indexing and `_persist_scraped_file`, preserving their displaced-content cleanup/history policies; use `remove_from_db()` in `_confirm_file_location`. |
+| Archives App: `archiver/server_edit.py` | Use `remove_from_db()` for deletion reconciliation and missing moved locations, `relocate_to()` for move/rename reconciliation, and `record_verified()` for move fallback indexing. |
 | Archives App: `archiver/routes.py` | Normal empty-location duplicate result; audit/remove the unused broken `remove_file_location` helper; preserve file-info selector semantics. |
 | Archives App: `archiver/file_info.py`, templates | Preserve metadata/status output, suppress restricted source text, and explain restrictions and zero locations. |
 | Archives App: `archiver/archive_search.py` | Location-based membership; preserve restricted content matches and metadata while suppressing snippets in results and exports. |

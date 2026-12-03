@@ -11,7 +11,6 @@ from datetime import timedelta, datetime
 from typing import Callable
 from rq.timeouts import JobTimeoutException
 from sqlalchemy import func, literal
-from archives_application.archiver import file_locations
 
 
 # Create the app context so that tasks can access app extensions even though
@@ -23,11 +22,26 @@ SCRAPE_MAX_FILE_SIZE_BYTES = 100 * 1024 ** 3
 
 
 def add_file_to_db_task(filepath: str,  queue_id: str, archiving: bool = False):
-    """
-    This function adds a file to the database.
-    :param filepath: The path of the file to add to the database.
-    :param queue_id: The id of task in the worker queue.
-    :param archiving: A flag to indicate if the file is being added to the database as part of an archiving event.
+    """Hash and index one archive file, updating an existing normalized location.
+
+    Args:
+        filepath: App-visible file path under ARCHIVES_LOCATION. User paths
+            must have been converted before enqueueing this task.
+        queue_id: Existing WorkerTaskModel task ID used for status reporting.
+        archiving: Also attach the resulting file ID to the earliest matching
+            archival event, comparing its filename/path case-insensitively.
+
+    Returns:
+        The canonical integer file ID on success, or None after a caught
+        failure. A missing archival event is recorded in task results without
+        discarding successfully indexed file/location data.
+
+    Notes:
+        Enters the worker app context, validates the path before hashing,
+        and commits content/location changes together. Displaced unlocated
+        content follows the existing restricted-identity retention policy.
+        Exceptions are caught, pending work is rolled back, and the task is
+        marked failed. Archival-event linking is a subsequent transaction.
     """
     with app.app_context():
         task_results = {'queue_id': queue_id, 'filepath': filepath}
@@ -36,18 +50,19 @@ def add_file_to_db_task(filepath: str,  queue_id: str, archiving: bool = False):
             utils.RQTaskUtils.initiate_task_subroutine(q_id=queue_id,
                                                        sql_db=db)
             
-            server_directories, filename = file_locations.location_from_app_path(
+            server_directories, filename = utils.FileServerUtils.app_path_to_db_location(
                 filepath, flask.current_app.config['ARCHIVES_LOCATION'])
             file_hash = utils.FilesUtils.get_hash(filepath)
-            result = file_locations.write_verified_file(
-                db, filepath, flask.current_app.config['ARCHIVES_LOCATION'],
-                file_hash, os.path.getsize(filepath), cleanup_displaced=True)
+            result = FileLocationModel.record_verified(
+                server_directories, filename, file_hash, os.path.getsize(filepath), cleanup_displaced=True)
             file_id = result['file_id']
             db.session.commit()
 
             # if adding the file to database is connected to archiving event, update associated archived_files entry   
             if archiving:
                 search_path = '/'.join(part for part in (server_directories, filename) if part)
+                # Historical event paths may be absolute or use Windows separators.
+                # Match a complete relative suffix, treating '%' and '_' literally.
                 escaped_path = search_path.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
                 destination = func.lower(func.replace(ArchivedFileModel.destination_path, chr(92), '/'))
                 archived_file = db.session.query(ArchivedFileModel).filter(
@@ -120,15 +135,33 @@ def _scrape_directories(archives_location, start_location, check_deadline):
 
 
 def _persist_scraped_file(db, file, archives_location, file_hash, file_size):
-    """Commit observed content and its path together, returning counter changes.
+    """Commit one daily-scrape observation and return its counter increments.
 
-    The caller rolls back failures. Replaying an existing path updates its content
-    association instead of inserting another location, including case variants.
-    Historical content rows are retained.
+    Args:
+        db: App SQLAlchemy extension whose session owns the transaction.
+        file: App-visible file path under archives_location.
+        archives_location: Root used to derive the relative directory/name.
+        file_hash: Complete content hash already calculated by the scrape.
+        file_size: Observed size in bytes for a new canonical content record.
+
+    Returns:
+        Integer Files Added, File Locations Added, File Locations Updated,
+        and Files Confirmed increments, excluding internal record IDs.
+
+    Raises:
+        ValueError: The file path is invalid or outside the archive root.
+        sqlalchemy.exc.SQLAlchemyError: Persistence or commit fails; the
+            scrape caller must roll back before continuing or reporting.
+
+    Notes:
+        Requires the caller's app context. Replay, including case variants,
+        updates the same location. Daily scraping retains historical content
+        rows. The return occurs after commit so counters describe durable work.
     """
-    result = file_locations.write_verified_file(
-        db, file, archives_location, file_hash, file_size)
+    directory, filename = utils.FileServerUtils.app_path_to_db_location(file, archives_location)
+    result = FileLocationModel.record_verified(directory, filename, file_hash, file_size)
     db.session.commit()
+    # The model also returns record IDs; daily progress accepts only counter keys.
     return {key: value for key, value in result.items()
             if key not in {'file_id', 'location_id'}}
 
@@ -355,11 +388,35 @@ def confirm_file_locations_task(archive_location: str, confirming_time: timedelt
 
 
 def scrape_location_files_task(scrape_location: str, queue_id: str, recursively: bool = True, confirm_data: bool = True):
-    """Confirm a scoped location, then discover files and enqueue their indexing.
+    """Confirm indexed paths in a directory and enqueue newly discovered files.
 
-    Phase/current-path snapshots describe this parent task, not child indexing
-    completion. Saves occur only between committed operations. Interrupted runs
-    retain diagnostics but do not automatically resume or deduplicate queued jobs.
+    Args:
+        scrape_location: App-visible directory beneath ARCHIVES_LOCATION.
+        queue_id: Existing parent WorkerTaskModel task ID.
+        recursively: Walk descendants when true; otherwise inspect one level.
+        confirm_data: First check indexed locations, remove missing records
+            under the retention policy, and skip files already indexed. When
+            false, discover/enqueue eligible files without that precheck.
+
+    Returns:
+        The parent's status-details dictionary: phase/current paths,
+        committed confirmation counters, successful child job IDs, errors,
+        and a stop reason. Parent completion does not mean child indexing
+        has completed.
+
+    Raises:
+        ValueError: The scope is outside the archive root.
+        FileNotFoundError: The requested directory is unavailable.
+        Exception: Validation, enumeration, timeout, or progress persistence
+            fails outside an individual file check; failed status is saved
+            before propagating the exception.
+
+    Notes:
+        Enters the worker app context and commits confirmation work per
+        location. Individual check/enqueue failures roll back and accumulate
+        in Errors while other files may proceed. Excluded names/extensions
+        are preserved. Reruns do not resume a cursor or deduplicate pending
+        child jobs; case-insensitive discovery checks current indexed rows.
     """
     with app.app_context():
         db = flask.current_app.extensions['sqlalchemy']
@@ -390,17 +447,14 @@ def scrape_location_files_task(scrape_location: str, queue_id: str, recursively:
                 raise ValueError("Scrape location must be inside the archive root")
             if not os.path.isdir(scrape_location):
                 raise FileNotFoundError(f"Scrape location is unavailable: {scrape_location}")
-            query_dirs = file_locations.directory_from_app_path(scrape_location, archive_location)
-            known_paths = set()
+            query_dirs = utils.FileServerUtils.app_path_to_db_dir(scrape_location, archive_location)[0]
             if confirm_data:
                 log["Current Directory"] = query_dirs or "."
                 progress.set_phase("confirming_locations")
                 locations = db.session.query(
                     FileLocationModel.id, FileLocationModel.file_id,
                     FileLocationModel.file_server_directories, FileLocationModel.filename,
-                    func.lower(FileLocationModel.file_server_directories).label('directory_key'),
-                    func.lower(FileLocationModel.filename).label('filename_key'),
-                ).filter(file_locations.directory_predicate(query_dirs, recursively))
+                ).filter(FileLocationModel.directory_filter(query_dirs, recursively))
 
                 # Keyset batches tolerate commits/deletions without holding a
                 # server cursor open or loading every ORM row at once.
@@ -410,7 +464,6 @@ def scrape_location_files_task(scrape_location: str, queue_id: str, recursively:
                         FileLocationModel.id).limit(1000).all()
                     if not batch:
                         break
-                    known_paths.update((row.directory_key or "", row.filename_key) for row in batch)
                     for location in batch:
                         directory = location.file_server_directories or ""
                         relative_path = os.path.join(directory, location.filename)
@@ -434,8 +487,6 @@ def scrape_location_files_task(scrape_location: str, queue_id: str, recursively:
                             log["Files Confirmed"] += int(exists)
                             log["Last Completed Location ID"] = location.id
                             log["Last Checked File"] = relative_path
-                            if not exists:
-                                known_paths.discard((location.directory_key or "", location.filename_key))
                         progress.save()
                     last_id = batch[-1].id
 
@@ -448,14 +499,15 @@ def scrape_location_files_task(scrape_location: str, queue_id: str, recursively:
                 directories.sort()
                 if not recursively:
                     directories.clear()
-                directory = file_locations.directory_from_app_path(root, archive_location)
+                directory = utils.FileServerUtils.app_path_to_db_dir(root, archive_location)[0]
                 log["Directories Scanned"] += 1
                 log["Current Directory"] = directory or "."
                 log["Current File"] = None
                 log["Current File Started"] = None
                 progress.save(force=True)
-                keys = (file_locations.database_lower(db, [directory, *files])
-                        if confirm_data and known_paths else {})
+                # The model returns these candidate spellings, so set membership
+                # needs no Python lower()/casefold() approximation of database rules.
+                indexed_names = FileLocationModel.indexed_filenames(directory, files) if confirm_data else set()
                 for filename in sorted(files):
                     filepath = os.path.join(root, filename)
                     relative_path = os.path.join(directory, filename)
@@ -466,7 +518,7 @@ def scrape_location_files_task(scrape_location: str, queue_id: str, recursively:
                         log["Files Excluded"] += 1
                         progress.save()
                         continue
-                    if keys and (keys[directory], keys[filename]) in known_paths:
+                    if filename in indexed_names:
                         log["Files Already Known"] += 1
                         progress.save()
                         continue

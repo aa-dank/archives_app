@@ -2826,3 +2826,54 @@ Follow-on: the user owns step 5, including real PostgreSQL/concurrency and SMB
 verification and coordinated deployment. Other applications writing locations
 need their own compatible write handling. No live database, archive share,
 deployment, or companion application was changed.
+
+---
+
+## Entry 087 - Consolidate case-insensitive location logic on the models
+**Date:** 2026-12-03
+**Author:** OpenAI Codex
+
+Reviewed the first path-uniqueness implementation for unnecessary abstractions
+and duplicate ownership. Removed `archiver/file_locations.py`. Location identity,
+directory matching, verified writes, and relocation now live on
+`FileLocationModel`, alongside its existing removal method. Canonical content
+creation belongs to `FileModel.get_or_create()`. Models use the shared SQLAlchemy
+session without committing or performing filesystem I/O; worker tasks continue
+to own hashing, transaction completion, rollback, and progress reporting.
+
+Consolidated mounted-path conversion into the existing
+`FileServerUtils.app_path_to_db_dir()` and a small `app_path_to_db_location()`
+adapter. Conversion validates the archive boundary and raw path once and
+preserves the configured Linux prefix, actual capitalization, and meaningful
+spaces. Removed the unused server-removal wrapper and path-joining helper after
+their callers moved to model lifecycle methods; updated the retention spec's
+implementation map.
+
+Scoped discovery now asks `FileLocationModel.indexed_filenames()` which supplied
+names already exist. A bounded VALUES/EXISTS query compares names entirely under
+database `lower()` rules and returns the original candidate spellings. This
+replaces generic UNION-based case conversion and the cross-phase known-path set.
+Case-only relocation excludes the source ID when looking for a destination.
+Removed savepoints, constraint-name inspection, and automatic retry loops;
+unexpected concurrent deletion/relocation conflicts now propagate to the
+caller's existing rollback/error handling for operator review or a later rerun.
+Ordinary competing inserts still use the unique index's expression conflict
+target and a locked update of the existing row.
+
+Affected runtime components: file/location model methods, path conversion,
+indexing tasks, and server-edit reconciliation. Stable location IDs, displaced
+content/history policy, restriction retention, nullable legacy root handling,
+directory boundaries, exclusions, and the upstream index definition remain.
+Shared DB-prefix conversion also rejects traversal/out-of-root values for its
+existing callers. No database migration, filesystem mutations, or changes to
+search ranking.
+
+Verification: 350 local tests passed with 3 optional live-store tests skipped.
+Fifteen model/path regressions cover stable IDs, content replacement, an injected
+insert conflict, case-only relocation, retention, rollback, large candidate
+lists, differing database case rules, and invalid paths. PostgreSQL compilation
+of the new discovery query and expression conflict target passed; Python syntax
+and diff checks passed. Existing dependency warnings remain. Follow-on: live
+PostgreSQL concurrency/locale and SMB verification and coordinated deployment
+remain the user's separate step 5. No live database, archive share, or companion
+application was modified.

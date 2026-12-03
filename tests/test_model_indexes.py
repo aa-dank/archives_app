@@ -7,6 +7,7 @@ from archives_application.models import FileLocationModel
 
 
 def test_file_locations_parent_index_matches_migration_21d6b8f0a4c9():
+    """Verify parent-lookup index metadata and PostgreSQL DDL match the upstream migration."""
     table = FileLocationModel.__table__
     indexes = [
         index for index in table.indexes
@@ -25,6 +26,7 @@ def test_file_locations_parent_index_matches_migration_21d6b8f0a4c9():
 
 
 def test_file_locations_path_index_matches_migration_6f29a1c8d3e0():
+    """Verify unique expression-index metadata and PostgreSQL DDL match the deployed index."""
     indexes = [index for index in FileLocationModel.__table__.indexes
                if index.name == "uq_file_locations_path_ci"]
     assert len(indexes) == 1
