@@ -566,7 +566,10 @@ def toggle_sql_logging():
     flask.current_app.config['SQLALCHEMY_ECHO'] = not current_echo
     db_logger = logging.getLogger('sqlalchemy.engine')
     if not current_echo:
-        db_logger = app_config.setup_sql_logging(log_filepath=log_path)
+        db_logger = app_config.setup_sql_logging(
+            log_filepath=log_path,
+            formatter=flask.current_app.config['DEFAULT_LOGGING_FORMATTER'],
+        )
         db_logger.disabled = False
     else:
         db_logger.handlers.clear()

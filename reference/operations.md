@@ -36,6 +36,26 @@ Archive search runs synchronously in the web process. Large unscoped content que
 
 The Docker files record a development web/Valkey stack with site-specific CIFS mounts. They do not include PostgreSQL, an RQ-worker service, or a maintenance scheduler. They should not be read as a complete description of the deployed infrastructure.
 
+### Application log versions
+
+Python log output includes `app_version=<project version>`, for example
+`app_version=1.19.13`. Filter on this field to isolate messages from a release.
+The version is read from `pyproject.toml` once when the application package is
+imported; restart both web and worker processes after deploying a new version.
+
+Flask, root-level task logs, and RQ use a shared formatter. Configured root
+destinations and levels are retained. Without root handlers, the app reuses
+Gunicorn's error handlers and level, or defaults to stderr at INFO outside
+Gunicorn. Existing Gunicorn error/access handlers in the application process
+also receive the versioned formatter. Gunicorn master startup messages emitted
+before application initialization and arbitrary `print()` output are outside
+this setup.
+
+`SQLALCHEMY_ECHO` enables the app's versioned SQL file and console handlers;
+automatic engine/pool echo defaults to off to avoid another console copy.
+Keep SQL debugging disabled during normal operation. Existing log parsers must
+allow the added `app_version` field after the severity.
+
 ### Current worker concurrency
 
 Production uses PostgreSQL 17 and a single RQ worker process. Traffic is low,

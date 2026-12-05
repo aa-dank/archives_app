@@ -2877,3 +2877,40 @@ and diff checks passed. Existing dependency warnings remain. Follow-on: live
 PostgreSQL concurrency/locale and SMB verification and coordinated deployment
 remain the user's separate step 5. No live database, archive share, or companion
 application was modified.
+
+---
+
+## Entry 088 - Include the application version in web and worker logs
+**Date:** 2026-12-03
+**Author:** OpenAI Codex
+
+Added `app_version=<version>` after the severity in the shared Python log
+formatter so release-specific issues can be filtered across deployments.
+The value uses the existing `pyproject.toml` version loaded at package import.
+Flask and root-level task logs share configured root handlers, or reuse
+Gunicorn's error handlers and level when no root handlers exist. Local processes
+default to stderr at INFO. Existing Gunicorn error/access handlers in the app
+process receive the same formatter. RQ uses the shared root output; worker
+startup messages now use logging instead of stdout prints. Repeated app
+initialization removes Flask's fallback handler and avoids duplicate output.
+
+SQL debug file/console output uses the versioned formatter and replaces its
+previous app-owned handlers when configured again. Corrected the rotating-file
+handler import. Both startup and the admin toggle pass the formatter explicitly;
+SQL setup has no dependency on a Flask application context. Automatic engine/pool
+echo defaults to off so the app's SQL logging switch does not also produce an
+unversioned console copy. Affected components: app factory, logging/configuration
+helpers, worker entry point, and operations reference. No schema or archive-file
+changes.
+
+Verification (rechecked 2026-12-04): 355 local tests passed with 3 optional
+live-store tests skipped. Five new regressions exercise local/Gunicorn output, configured levels and
+destinations, root-level tasks, exception tracebacks, worker startup and real
+RQ logging setup, repeated initialization, SQL admin toggles, and actual SQLite
+SQL file/console output. No live database, queue, archive share, or deployment
+was changed.
+
+Follow-on: restart matching web and worker processes when deploying; update
+log parsers that assume the previous field positions. Gunicorn master messages
+before application initialization and arbitrary print output remain outside
+the formatter. No migration or new configuration setting is required.

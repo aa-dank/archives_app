@@ -3,7 +3,6 @@
 import os
 import flask
 import glob
-import logging
 import rq
 import warnings
 import archives_application.app_config as app_config
@@ -37,9 +36,7 @@ config_json = os.environ.get('ARCHIVES_CONFIG_FILE', 'deploy_app_config.json')
 def create_app(config_class=app_config.json_to_config_factory(google_creds_path=google_creds_json,
                                                               config_json_path=config_json)):
 
-    # logging format
-    # example usage: https://github.com/tenable/flask-logging-demo
-    default_formatter = logging.Formatter('[%(asctime)s] %(levelname)s in %(module)s in %(pathname)s: %(message)s')
+    default_formatter = app_config.setup_logging(VERSION)
     
     # start app
     app = flask.Flask(__name__)
@@ -48,23 +45,17 @@ def create_app(config_class=app_config.json_to_config_factory(google_creds_path=
     # https://stackoverflow.com/questions/20625582/how-to-deal-with-settingwithcopywarning-in-pandas
     pd.options.mode.chained_assignment = None
 
-    # if the app is not being debugged, then we need to use the gunicorn logger handlers when in production.
-    # also need to do 'something' so that it can accept proxy calls
+    # Accept forwarded proxy headers in production.
     if not app.debug:
-        app.logger.handlers = logging.getLogger('gunicorn.error').handlers
-
         # https://flask.palletsprojects.com/en/2.3.x/deploying/proxy_fix/
         # https://werkzeug.palletsprojects.com/en/1.0.x/middleware/proxy_fix/
         app.wsgi_app = ProxyFix(app.wsgi_app)
 
 
-    # set universal format for all logging handlers.
-    app.config['DEFAULT_LOGGING_FORMATTER'] = default_formatter
-    for handler in app.logger.handlers:
-        handler.setFormatter(default_formatter)
-
     # config app from config class
     app.config.from_object(config_class)
+    app.config['VERSION'] = VERSION
+    app.config['DEFAULT_LOGGING_FORMATTER'] = default_formatter
     # Use the worker's same resolution policy, including late environment
     # overrides and explicit configuration classes supplied by callers/tests.
     app.config['KEY_VALUE_STORE_URL'] = app_config.resolve_key_value_store_url(app.config)
@@ -76,20 +67,21 @@ def create_app(config_class=app_config.json_to_config_factory(google_creds_path=
     app.config.setdefault('SQLALCHEMY_ENGINE_OPTIONS', {})
     app.config['SQLALCHEMY_ENGINE_OPTIONS'].setdefault('pool_pre_ping', True)
     app.config['SQLALCHEMY_ENGINE_OPTIONS'].setdefault('pool_recycle', 1800)
+    # SQL debug output is managed by setup_sql_logging below. SQLAlchemy's
+    # automatic echo handlers would add an unversioned console copy.
+    app.config['SQLALCHEMY_ENGINE_OPTIONS'].setdefault('echo', False)
+    app.config['SQLALCHEMY_ENGINE_OPTIONS'].setdefault('echo_pool', False)
 
     db.init_app(app)
     bcrypt.init_app(app)
     login_manager.init_app(app)
-
-    # add version number to config
-    app.config['VERSION'] = VERSION
 
     # If the SQLALCHEMY_ECHO parameter is true, need to set up logs for logging sql.
     # This is useful for debugging sql queries and postgresql errors.
     # https://docs.sqlalchemy.org/en/13/core/engines.html#sqlalchemy.create_engine.params.echo
     if app.config.get("SQLALCHEMY_ECHO"):
         log_path = os.path.join(app.config.get("DATABASE_BACKUP_LOCATION"), app.config.get("SQLALCHEMY_LOG_FILE"))
-        app_config.setup_sql_logging(log_filepath=log_path)
+        app_config.setup_sql_logging(log_filepath=log_path, formatter=default_formatter)
 
     # Create Oauth client for using google services
     app.config['google_auth_client'] = WebApplicationClient(config_class.GOOGLE_CLIENT_ID)

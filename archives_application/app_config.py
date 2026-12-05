@@ -1,12 +1,14 @@
 # archives_application/app_config.py
 
-import flask
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import math
 import os
 import pathlib
 import tomllib
+
+from flask.logging import default_handler
 
 from archives_application.cache import KeyValueCache, positive_integer
 
@@ -78,6 +80,39 @@ def retrieve_app_version():
     with open(pathlib.Path(__file__).parent.parent / "pyproject.toml", "rb") as f:
         v_number = tomllib.load(f)["project"]["version"]
     return v_number
+
+
+def setup_logging(version):
+    """Share versioned output across Flask, root-level task logs, and RQ.
+
+    Reuse configured output destinations and levels. Without a configured root
+    handler, use Gunicorn's error destination/level or stderr at INFO locally.
+    RQ detects the root handler and does not install another console handler.
+    """
+    formatter = logging.Formatter(
+        f'[%(asctime)s] %(levelname)s app_version={version} '
+        'in %(module)s in %(pathname)s: %(message)s'
+    )
+    root_logger = logging.getLogger()
+    gunicorn_logger = logging.getLogger('gunicorn.error')
+    if not root_logger.handlers:
+        for handler in gunicorn_logger.handlers or [logging.StreamHandler()]:
+            root_logger.addHandler(handler)
+        if gunicorn_logger.handlers:
+            gunicorn_logger.propagate = False
+        root_logger.setLevel(gunicorn_logger.level or logging.INFO)
+
+    app_logger = logging.getLogger('archives_application')
+    # A previously accessed Flask logger may already have its fallback handler.
+    # Root now provides its output, so keep only that single console path.
+    app_logger.removeHandler(default_handler)
+    for logger in (root_logger, app_logger, gunicorn_logger,
+                   logging.getLogger('gunicorn.access'),
+                   logging.getLogger('rq.worker'), logging.getLogger('rq.job')):
+        for handler in logger.handlers:
+            handler.setFormatter(formatter)
+    return formatter
+
 
 def google_creds_from_creds_json(creds_path):
     with open(creds_path) as creds_json:
@@ -182,28 +217,25 @@ def json_to_config_factory(google_creds_path: str, config_json_path: str):
     # values, the config_dict here.
     return type("DynamicServerConfig", (), config_dict)
 
-def setup_sql_logging(log_filepath):
-    """
-    Set up a logger instance to log SQLAlchemy database activity to a file and to the console.
-
-    @param log_filepath:
-    @return:
-    """
-    handler = logging.RotatingFileHandler(log_filepath, maxBytes=10000, backupCount=1)
-    handler.setLevel(logging.DEBUG)
-    if flask.current_app.config.get('DEFAULT_LOGGING_FORMATTER'):
-       formatter = flask.current_app.config.get('DEFAULT_LOGGING_FORMATTER')
-       handler.setFormatter(formatter)
+def setup_sql_logging(log_filepath, formatter):
+    """Send SQL debugging to a rotating file and console using the app formatter."""
     db_logger = logging.getLogger('sqlalchemy.engine')
-    db_logger.addHandler(handler)
-
-    # Add a StreamHandler to log to the console as well
-    console_handler = logging.StreamHandler()
-    console_handler.setLevel(logging.DEBUG)
-    if flask.current_app.config.get('DEFAULT_LOGGING_FORMATTER'):
-        formatter = flask.current_app.config.get('DEFAULT_LOGGING_FORMATTER')
-        console_handler.setFormatter(formatter)
-    db_logger.addHandler(console_handler)
+    # App creation and the admin toggle can configure SQL output again.
+    for existing_handler in list(db_logger.handlers):
+        if existing_handler.name in ('archives.sql.file', 'archives.sql.console'):
+            db_logger.removeHandler(existing_handler)
+            existing_handler.close()
+    for name, handler in (
+        ('archives.sql.file', RotatingFileHandler(log_filepath, maxBytes=10000, backupCount=1)),
+        ('archives.sql.console', logging.StreamHandler()),
+    ):
+        handler.set_name(name)
+        handler.setLevel(logging.DEBUG)
+        handler.setFormatter(formatter)
+        db_logger.addHandler(handler)
+    # This logger owns both file and console output; propagation would repeat
+    # each SQL message through the shared root console handler.
+    db_logger.propagate = False
     db_logger.setLevel(logging.DEBUG)
     return db_logger
 
