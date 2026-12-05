@@ -2,15 +2,19 @@
 
 import io
 import logging
+import os
 import runpy
+import traceback
 
 import pytest
 import rq
+from flask import get_flashed_messages
 from flask.logging import default_handler
 from rq.logutils import setup_loghandlers
 from sqlalchemy import text
 
-from archives_application import VERSION, app_config, create_app, db
+from archives_application import VERSION, app_config, create_app, db, utils
+from archives_application.archiver import routes as archiver_routes
 from archives_application.main.routes import toggle_sql_logging
 
 
@@ -124,6 +128,63 @@ def test_existing_root_destination_and_level_are_preserved(isolated_logging):
     assert 'suppressed-marker' not in output.getvalue()
     assert f'app_version={VERSION}' in output.getvalue()
     assert output.getvalue().count('configured-root-marker') == 1
+
+
+def test_formatter_identifies_utc_time_process_logger_and_source(isolated_logging):
+    isolated_logging()
+    formatter = app_config.setup_logging(VERSION)
+    record = logging.LogRecord('rq.worker', logging.ERROR, '/app/task.py', 42,
+                               'task failed', (), None)
+    record.created = 0.123
+    record.msecs = 123
+
+    assert formatter.format(record) == (
+        f'[1970-01-01T00:00:00.123Z] ERROR app_version={VERSION} '
+        f'logger=rq.worker pid={os.getpid()} in /app/task.py:42: task failed'
+    )
+
+
+def test_api_exception_logs_one_traceback_and_preserves_response(isolated_logging, capsys):
+    isolated_logging()
+    app = create_app(Config)
+    with app.app_context():
+        try:
+            raise ValueError('api-failure-marker')
+        except ValueError as error:
+            expected_body = f'Operation failed\n{error}\n\nStack trace:\n{traceback.format_exc()}'
+            response = utils.FlaskAppUtils.api_exception_subroutine('Operation failed', error)
+
+    output = capsys.readouterr()
+    assert output.out == ''
+    assert output.err.count('Traceback (most recent call last):') == 1
+    assert 'ValueError: api-failure-marker' in output.err
+    assert f'app_version={VERSION}' in output.err
+    assert response.status_code == 500
+    assert response.get_data(as_text=True) == expected_body
+
+
+def test_confirmation_failure_logs_traceback_and_preserves_redirect(isolated_logging, monkeypatch, capsys):
+    isolated_logging()
+    app = create_app(Config)
+
+    def fail_to_record_task(*args, **kwargs):
+        raise RuntimeError('confirmation-failure-marker')
+
+    monkeypatch.setattr(archiver_routes.db.session, 'add', fail_to_record_task)
+    with app.test_request_context('/test/confirm_files'):
+        # Call the real handler, bypassing only its admin-role decorator.
+        response = archiver_routes.test_confirm_files.__wrapped__()
+        assert response.status_code == 302 and response.location == '/home'
+        assert get_flashed_messages(with_categories=True) == [
+            ('warning', 'Confirm file locations error: confirmation-failure-marker'),
+        ]
+
+    output = capsys.readouterr()
+    assert output.out == ''
+    assert 'Confirm file locations failed' in output.err
+    assert 'RuntimeError: confirmation-failure-marker' in output.err
+    assert output.err.count('Traceback (most recent call last):') == 1
+    assert f'app_version={VERSION}' in output.err
 
 
 def test_worker_entrypoint_and_rq_use_versioned_output(isolated_logging, monkeypatch, capsys):

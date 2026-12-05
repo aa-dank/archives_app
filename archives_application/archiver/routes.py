@@ -2632,7 +2632,7 @@ def test_confirm_files():
         return flask.Response(json.dumps(confirm_dict), status=200)
     
     except Exception as e:
-        print(e)
+        flask.current_app.logger.exception("Confirm file locations failed")
         flask.flash(f"Confirm file locations error: {e}", 'warning')
         return flask.redirect(flask.url_for('main.home'))
 

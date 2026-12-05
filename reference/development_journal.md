@@ -2914,3 +2914,32 @@ Follow-on: restart matching web and worker processes when deploying; update
 log parsers that assume the previous field positions. Gunicorn master messages
 before application initialization and arbitrary print output remain outside
 the formatter. No migration or new configuration setting is required.
+
+---
+
+## Entry 089 - Add log source details and clean up exception output
+**Date:** 2026-12-04
+**Author:** OpenAI Codex
+
+Extended the shared log formatter with logger name, process ID, and source line
+number to distinguish web/worker processes and locate failing code. Timestamps
+now use UTC with milliseconds and a `Z` suffix, independent of the host timezone.
+This applies to the existing web, task, RQ, Gunicorn, and SQL logging setup.
+
+Removed the manually embedded traceback from the API exception helper's log
+message; exception logging now emits it once. The helper's HTTP 500 response
+body is unchanged. The `/test/confirm_files` error handler now logs the failure
+with its traceback instead of printing the exception to stdout; its warning
+flash and redirect remain unchanged. Affected runtime components: shared
+logging configuration, API exception helper, and archive confirmation test route.
+
+Verification: 358 tests passed with 3 optional live-store checks skipped. The
+eight logging tests also passed with the process timezone set to Pacific time.
+New regressions cover UTC timestamps/source fields, a single API traceback with
+the existing response, and logged confirmation failures with the existing flash
+and redirect. Diff checks passed. No live database, queue, archive share, or
+deployment was changed.
+
+Follow-on: restart web and worker processes when deploying. Update log parsers
+for the UTC timestamp and added logger, process, and source-line fields. No new
+configuration setting or database migration is required.

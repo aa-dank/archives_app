@@ -1021,7 +1021,7 @@ class FlaskAppUtils:
         @return:
         """
         stack_trace = traceback.format_exc()
-        flask.current_app.logger.error(f"{thrown_exception}\n{stack_trace}", exc_info=True)
+        flask.current_app.logger.exception('%s', thrown_exception)
         response_body = f"{response_message}\n{thrown_exception}\n\nStack trace:\n{stack_trace}"
         return flask.Response(response_body, status=500)
     

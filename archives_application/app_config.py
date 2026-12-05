@@ -6,6 +6,7 @@ from logging.handlers import RotatingFileHandler
 import math
 import os
 import pathlib
+import time
 import tomllib
 
 from flask.logging import default_handler
@@ -90,9 +91,11 @@ def setup_logging(version):
     RQ detects the root handler and does not install another console handler.
     """
     formatter = logging.Formatter(
-        f'[%(asctime)s] %(levelname)s app_version={version} '
-        'in %(module)s in %(pathname)s: %(message)s'
+        f'[%(asctime)s.%(msecs)03dZ] %(levelname)s app_version={version} '
+        'logger=%(name)s pid=%(process)d in %(pathname)s:%(lineno)d: %(message)s',
+        datefmt='%Y-%m-%dT%H:%M:%S',
     )
+    formatter.converter = time.gmtime
     root_logger = logging.getLogger()
     gunicorn_logger = logging.getLogger('gunicorn.error')
     if not root_logger.handlers:

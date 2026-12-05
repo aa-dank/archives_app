@@ -43,6 +43,14 @@ Python log output includes `app_version=<project version>`, for example
 The version is read from `pyproject.toml` once when the application package is
 imported; restart both web and worker processes after deploying a new version.
 
+Each entry starts with a UTC timestamp, including milliseconds and a `Z` suffix,
+then severity, application version, logger name, process ID, and source path with
+line number. For example:
+
+```text
+[2026-12-04T18:30:00.123Z] ERROR app_version=1.19.13 logger=archives_application pid=1234 in /app/archives_application/archiver/routes.py:2635: Confirm file locations failed
+```
+
 Flask, root-level task logs, and RQ use a shared formatter. Configured root
 destinations and levels are retained. Without root handlers, the app reuses
 Gunicorn's error handlers and level, or defaults to stderr at INFO outside
@@ -54,7 +62,7 @@ this setup.
 `SQLALCHEMY_ECHO` enables the app's versioned SQL file and console handlers;
 automatic engine/pool echo defaults to off to avoid another console copy.
 Keep SQL debugging disabled during normal operation. Existing log parsers must
-allow the added `app_version` field after the severity.
+allow the UTC timestamp and the added version, logger, process, and source-line fields.
 
 ### Current worker concurrency
 
