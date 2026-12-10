@@ -159,3 +159,90 @@ def test_get_lookup_feedback_works_with_csrf_enabled(app, client):
     response = client.get("/caan_info/missing")
     assert response.status_code == 404
     assert 'name="csrf_token"' not in response.text
+
+
+@pytest.fixture()
+def alias_caans(app):
+    with app.app_context():
+        db.session.add_all([
+            CAANModel(
+                id=3, caan="7179", name="Nat Sci 2 Main Building",
+                description="Teaching laboratories",
+                aliases="Natural Sciences 2\nNS2\nScience Hill",
+            ),
+            CAANModel(id=4, caan="7180", aliases="Natural Sciences Annex"),
+        ])
+        db.session.commit()
+
+
+@pytest.mark.parametrize("query, expected", [
+    ("nAtUrAl ScIeNcEs", ["7179", "7180"]),
+    ("NS2", ["7179"]),
+    ("Scien", ["7179", "7180"]),
+    ("7179 natural sciences", ["7179"]),
+    ("Main natural laboratories", ["7179"]),
+    ("NS2 Hill", ["7179"]),
+    ("natural sciences annex", ["7180"]),
+    ("natural missing", []),
+])
+def test_alias_search_preserves_substring_and_cross_field_and_matching(
+    app, client, alias_caans, query, expected,
+):
+    response = client.get("/caan_search", query_string={"search_query": query})
+    assert response.status_code == 200
+    for caan in ("7110", "70A", "7179", "7180"):
+        assert (f'href="/caan_info/{caan}"' in response.text) == (caan in expected)
+    if expected:
+        assert response.text.count('href="/caan_info/') == len(expected)
+        positions = [response.text.index(f'href="/caan_info/{caan}"') for caan in expected]
+        assert positions == sorted(positions)
+    else:
+        assert "No results." in response.text
+
+
+@pytest.mark.parametrize("aliases", [None, "", " \n\t"])
+def test_empty_aliases_preserve_existing_search_and_detail(app, client, aliases):
+    with app.app_context():
+        db.session.get(CAANModel, 1).aliases = aliases
+        db.session.commit()
+    for url in ("/caan_search?search_query=library", "/caan_info/7110"):
+        response = client.get(url)
+        assert response.status_code == 200
+        assert "Library" in response.text
+        assert "Also known as:" not in response.text
+
+
+def test_alias_display_formats_lines_and_escapes_html(app, client):
+    with app.app_context():
+        db.session.get(CAANModel, 1).aliases = (
+            '  Campus Library \r\n\r\n <script>alert("alias")</script> \n'
+        )
+        db.session.commit()
+    for url in ("/caan_search?search_query=campus", "/caan_info/7110"):
+        response = client.get(url)
+        assert response.status_code == 200
+        assert "Also known as:" in response.text
+        assert 'Campus Library; &lt;script&gt;alert(&#34;alias&#34;)&lt;/script&gt;' in response.text
+        assert '<script>alert("alias")</script>' not in response.text
+
+
+def test_alias_updates_are_visible_on_the_next_search(app, client):
+    url = "/caan_search?search_query=McHenry"
+    assert "No results." in client.get(url).text
+    with app.app_context():
+        db.session.get(CAANModel, 1).aliases = "McHenry"
+        db.session.commit()
+    response = client.get(url)
+    assert response.status_code == 200
+    assert 'href="/caan_info/7110"' in response.text
+    assert "Also known as:" in response.text
+
+
+def test_aliases_use_general_search_and_keep_exact_caan_navigation(client, alias_caans):
+    response = client.get("/caan_search?enter_caan=NS2")
+    assert response.status_code == 200
+    assert "No CAAN found for" in response.text
+    assert "search by name, description, or aliases" in response.text
+    response = client.get("/caan_search?enter_caan=7179")
+    assert response.status_code == 302
+    assert urlsplit(response.location).path == "/caan_info/7179"

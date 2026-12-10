@@ -2943,3 +2943,38 @@ deployment was changed.
 Follow-on: restart web and worker processes when deploying. Update log parsers
 for the UTC timestamp and added logger, process, and source-line fields. No new
 configuration setting or database migration is required.
+
+---
+
+## Entry 090 - Include locally maintained aliases in CAAN discovery
+**Date:** 2026-12-09
+**Author:** OpenAI Codex
+
+Aligned `CAANModel.aliases` with the nullable text column and comment supplied by
+`business_services_db` Alembic revision `c8a4e2b7d190`. CAAN Search now includes
+aliases in its existing case-insensitive substring comparisons: every query
+word must match the number, name, description, or aliases of the same CAAN.
+Search results and CAAN detail pages display populated aliases as "Also known
+as," with newline-separated entries trimmed and joined for display. NULL,
+empty, and whitespace-only values omit that label. Template escaping applies
+to aliases. Search help and missing-CAAN feedback now mention aliases.
+
+Affected runtime components: CAAN model, search service/form, detail route, and
+search/detail templates. Alias values are read afresh on each search and remain
+externally maintained; this change adds no editor, backfill, synchronization
+writes, or runtime DDL. Project Search's exact linked-CAAN matching, Archive
+Search's exact CAAN scope, and the project-info API payload are unchanged.
+
+Verification: 57 focused tests passed, followed by the full suite with 372 tests
+passed and 3 optional live-store checks skipped. Fourteen new regressions cover
+alias-only matches, case and substring matching, AND logic across fields and
+alias lines, sorted unique results, NULL/blank aliases, escaped multiline
+display, newly populated aliases on a repeated search, and exact-number
+navigation. Tests used disposable SQLite data; no live database, aliases, file
+share, or deployment was changed. Diff checks passed. No browser screenshots
+were captured because a browser runtime was unavailable.
+
+Follow-on: ensure upstream revision `c8a4e2b7d190` is applied before deploying
+the updated model, then deploy the Python and templates together and restart
+web/worker processes. Once deployed, adding aliases requires no app restart or
+cache refresh. Continue maintaining one alias per line outside FileMaker sync.

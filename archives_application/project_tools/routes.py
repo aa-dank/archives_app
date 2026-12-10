@@ -395,6 +395,7 @@ def caan_info(caan):
             caan=caan_record.caan,
             caan_name=caan_record.name,
             caan_description=caan_record.description,
+            caan_aliases=caan_record.aliases,
             caan_address_street=caan_record.address_street,
             caan_address_city=caan_record.address_city,
             caan_address_zip=caan_record.address_zip,

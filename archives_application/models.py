@@ -729,6 +729,16 @@ class CAANModel(db.Model):
     caan = db.Column(db.String, nullable=False, unique=True)
     name = db.Column(db.String)
     description = db.Column(db.String)
+    aliases = db.Column(
+        db.Text,
+        nullable=True,
+        comment=(
+            "Locally maintained alternate names, abbreviations, and former names "
+            "used for CAAN discovery. One alias per line. "
+            "NULL means no aliases recorded. "
+            "Not populated or overwritten by FileMaker synchronization."
+        ),
+    )
     fmp_id_primary = db.Column(PGUUID(as_uuid=True), unique=True)
     latitude = db.Column(Double)
     longitude = db.Column(Double)

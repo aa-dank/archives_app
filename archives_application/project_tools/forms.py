@@ -18,5 +18,5 @@ class CAANSearchForm(FlaskForm):
         if value and caan_search.find_exact_caan(value) is None:
             raise ValidationError(
                 f'No CAAN found for “{value}”. Check the number, or clear this '
-                'field and use Search Query to search by name or description.'
+                'field and use Search Query to search by name, description, or aliases.'
             )

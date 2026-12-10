@@ -23,7 +23,12 @@
 			{% for row in table_list %}
 				<tr>
 					<td><a href="{{ url_for('project_tools.caan_info', caan=row.caan) }}">{{ row.caan }}</a></td>
-					<td>{{ row.name }}</td>
+					<td>
+						{{ row.name }}
+						{% if row.aliases and row.aliases.strip() %}
+						<small class="d-block text-muted"><strong>Also known as:</strong> {{ row.aliases.splitlines() | map('trim') | reject('equalto', '') | join('; ') }}</small>
+						{% endif %}
+					</td>
 					<td>{{ row.description }}</td>
 				</tr>
 			{% endfor %}

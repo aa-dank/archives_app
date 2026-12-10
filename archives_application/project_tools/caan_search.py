@@ -11,7 +11,7 @@ def find_exact_caan(value: str) -> CAANModel | None:
 
 
 def search_caans(query: str) -> list[dict[str, str]]:
-    """Match every whitespace-separated term against CAAN, name, or description."""
+    """Match every whitespace-separated term against CAAN metadata or aliases."""
     records = CAANModel.query
     for term in query.split():
         pattern = f"%{term}%"
@@ -19,9 +19,15 @@ def search_caans(query: str) -> list[dict[str, str]]:
             CAANModel.caan.ilike(pattern),
             CAANModel.name.ilike(pattern),
             CAANModel.description.ilike(pattern),
+            CAANModel.aliases.ilike(pattern),
         ))
     results = records.order_by(CAANModel.caan.asc()).all()
     return [
-        {"caan": row.caan, "name": row.name or "", "description": row.description or ""}
+        {
+            "caan": row.caan,
+            "name": row.name or "",
+            "description": row.description or "",
+            "aliases": row.aliases or "",
+        }
         for row in results
     ]

@@ -6,13 +6,13 @@
 		<a class="btn btn-outline-secondary btn-sm mb-3" href="{{ url_for('project_tools.caan_search') }}">Back to CAAN Search</a>
 		<h2>CAAN not found</h2>
 		<div class="alert alert-warning" role="alert">
-			No CAAN found for “{{ missing_caan }}”. Check the number below, or clear the Enter CAAN field and use Search Query to search by name or description.
+			No CAAN found for “{{ missing_caan }}”. Check the number below, or clear the Enter CAAN field and use Search Query to search by name, description, or aliases.
 		</div>
 	{% endif %}
 	<form method="GET" action="{{ url_for('project_tools.caan_search') }}" id="caan-search-form">
 		<fieldset class="form-group">
 			<legend class="border-bottom mb-4">CAAN Search</legend>
-			<p>Search for CAAN entries by number, name, or description. Entering an exact CAAN number will jump directly to its CAAN info page.</p>
+			<p>Search for CAAN entries by number, name, description, or aliases (alternate names). Entering an exact CAAN number will jump directly to its CAAN info page.</p>
 			<div class="form-group">
 				<h6>{{ form.enter_caan.label(class="form-control-label") }}</h6>
 				<p class="text-muted">Exact CAAN (optional direct navigation)</p>
@@ -27,7 +27,7 @@
 			</div>
 			<div class="form-group">
 				<h6>{{ form.search_query.label(class="form-control-label") }}</h6>
-				<p class="text-muted">Terms are matched (case-insensitive) against CAAN number, name, and description. Multiple words are combined with AND logic.</p>
+				<p class="text-muted">Terms are matched (case-insensitive) against CAAN number, name, description, and aliases. Multiple words are combined with AND logic.</p>
 				{% if form.search_query.errors %}
 					{{ form.search_query(class="form-control form-control-lg is-invalid", placeholder="e.g. bridge renovation coastal") }}
 					<div class="invalid-feedback">

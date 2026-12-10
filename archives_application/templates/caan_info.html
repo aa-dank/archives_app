@@ -4,6 +4,9 @@
     <div class="content-section">
         <a class="btn btn-outline-secondary btn-sm mb-3" href="{{ url_for('project_tools.caan_search') }}">Back to CAAN Search</a>
         <h2>CAAN {{ caan }}: {{ caan_name }}</h2>
+        {% if caan_aliases and caan_aliases.strip() %}
+        <p><strong>Also known as:</strong> {{ caan_aliases.splitlines() | map('trim') | reject('equalto', '') | join('; ') }}</p>
+        {% endif %}
         <div>
             <p>
                 This page lists CAAN details and associated projects with their respective root locations on the archives server.<br>

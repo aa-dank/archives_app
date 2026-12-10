@@ -19,6 +19,16 @@ ARCHIVES_CONFIG_FILE=test_config_wsl.json uv run pytest
 
 The tests cover project metadata search and workbook exports, shareable CAAN/archive search URLs, Archive Search caching/refresh/retention, and missing-path server-change responses. They use SQLite fixtures, temporary directories, mocked search queries, and a deterministic test-only cache with a controllable UTC clock; they do not validate PostgreSQL full-text search, live SMB operations, OAuth, or an end-to-end worker deployment. Opt-in live key-value store contract checks are documented in [Operations](operations.md#archive-search-caching). Tests still need the configuration/OAuth files because importing the app loads its default configuration first.
 
+CAAN Search includes the optional `caans.aliases` text column supplied by
+`business_services_db` Alembic revision `c8a4e2b7d190`. Apply that migration before
+deploying code that maps the column. Aliases contain one alternate name per line
+and are maintained locally, outside FileMaker synchronization. Each search word
+can match the CAAN number, name, description, or aliases; all words are required.
+Search results and CAAN detail pages show populated aliases as “Also known as.”
+NULL and blank values omit that label. Alias edits are read on the next request;
+the app does not populate or edit them. Project Search's exact linked-CAAN
+matching and Archive Search's exact CAAN scope are unchanged.
+
 For changes affecting those services, verify the relevant workflow in a configured development environment as well. Check formatting before submitting:
 
 ```bash
