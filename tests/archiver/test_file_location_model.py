@@ -5,23 +5,16 @@ from datetime import datetime
 import pytest
 from sqlalchemy import event, text
 
-from archives_application import create_app, db, utils
+from archives_application import db, utils
 from archives_application.models import ArchivedFileModel, FileLocationModel, FileModel, UserModel
 
 
-class TestConfig:
-    SECRET_KEY = "location-model-test"
-    SQLALCHEMY_DATABASE_URI = "sqlite://"
-    SQLALCHEMY_TRACK_MODIFICATIONS = False
-    GOOGLE_CLIENT_ID = "location-model-test"
-    KEY_VALUE_STORE_URL = "redis://localhost:6379/0"
-
-
 @pytest.fixture
-def app(tmp_path, create_file_content_tables):
+def app(make_app, tmp_path, create_file_content_tables):
     """Provide an isolated SQLite app with the location/lifecycle test schema.
 
     Args:
+        make_app: Factory for isolated Flask apps.
         tmp_path: Pytest temporary directory used as the archive root.
         create_file_content_tables: Fixture callback creating SQLite
             equivalents of the content dependency tables.
@@ -33,7 +26,7 @@ def app(tmp_path, create_file_content_tables):
     Notes:
         The session is removed and the in-memory engine disposed at teardown.
     """
-    app = create_app(TestConfig)
+    app = make_app()
     app.config["ARCHIVES_LOCATION"] = str(tmp_path)
     with app.app_context():
         for model in (UserModel, FileModel, FileLocationModel, ArchivedFileModel):

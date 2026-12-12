@@ -5,22 +5,13 @@ import re
 from openpyxl import load_workbook
 import pytest
 
-from archives_application import create_app, db
+from archives_application import db
 from archives_application.models import CAANModel, ContractModel, ProjectCaanModel, ProjectModel
 
 
-class TestConfig:
-    SECRET_KEY = "project-search-test"
-    SQLALCHEMY_DATABASE_URI = "sqlite://"
-    SQLALCHEMY_TRACK_MODIFICATIONS = False
-    GOOGLE_CLIENT_ID = "project-search-test-client"
-    KEY_VALUE_STORE_URL = "redis://localhost:6379/0"
-    USER_ARCHIVES_LOCATION = r"Z:\Archives"
-
-
 @pytest.fixture()
-def app():
-    app = create_app(TestConfig)
+def app(make_app):
+    app = make_app(USER_ARCHIVES_LOCATION=r"Z:\Archives")
     with app.app_context():
         db.engine.raw_connection().create_function(
             "btrim",
@@ -74,11 +65,6 @@ def app():
         ProjectCaanModel.__table__.drop(db.engine)
         CAANModel.__table__.drop(db.engine)
         ProjectModel.__table__.drop(db.engine)
-
-
-@pytest.fixture()
-def client(app):
-    return app.test_client()
 
 
 def test_empty_form_and_public_parameter_validation(client):

@@ -6,17 +6,8 @@ from types import SimpleNamespace
 import pytest
 import redis
 
-from archives_application import create_app, utils
+from archives_application import utils
 from archives_application.archiver import search_cache_maintenance as maintenance
-
-
-class TestConfig:
-    SECRET_KEY = "purge-test"
-    SQLALCHEMY_DATABASE_URI = "sqlite://"
-    SQLALCHEMY_TRACK_MODIFICATIONS = False
-    GOOGLE_CLIENT_ID = "purge-test-client"
-    KEY_VALUE_STORE_URL = "redis://localhost:6379/0"
-    CACHE_NAMESPACE = "test:files"
 
 
 class MemoryRedis:
@@ -48,8 +39,8 @@ class MemoryRedis:
 
 
 @pytest.fixture
-def env(tmp_path, monkeypatch):
-    app = create_app(TestConfig)
+def env(make_app, tmp_path, monkeypatch):
+    app = make_app(CACHE_NAMESPACE="test:files")
     backend = MemoryRedis()
     monkeypatch.setattr(maintenance.KeyValueCache, "from_url", lambda *args: SimpleNamespace(client=backend))
     monkeypatch.setattr(maintenance.utils.FlaskAppUtils, "create_temp_filepath",

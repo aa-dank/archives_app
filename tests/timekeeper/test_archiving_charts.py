@@ -11,7 +11,7 @@ import pandas as pd
 from plotly.io import to_html
 import pytest
 
-from archives_application import create_app, db
+from archives_application import db
 from archives_application.models import ArchivedFileModel, UserModel
 from archives_application.plotting import PLOTLY_CDN_URL
 from archives_application.timekeeper import routes
@@ -95,22 +95,15 @@ def test_date_bounds_include_end_day_and_reject_reversed_range():
         date_bounds(date(2026, 10, 11), date(2026, 10, 10))
 
 
-class TestConfig:
-    TESTING = True
-    SECRET_KEY = "archiving-charts-test"
-    SQLALCHEMY_DATABASE_URI = "sqlite://"
-    SQLALCHEMY_TRACK_MODIFICATIONS = False
-    GOOGLE_CLIENT_ID = "archiving-charts-test-client"
-    KEY_VALUE_STORE_URL = "redis://localhost:6379/0"
-    WTF_CSRF_ENABLED = False
-    ARCHIVES_LOCATION = "/srv/archives"
-    USER_ARCHIVES_LOCATION = r"Z:\Archives"
-
-
 @pytest.fixture()
-def app(monkeypatch):
+def app(make_app, monkeypatch):
     """Use isolated archive records; swallowed dashboard exceptions fail the test."""
-    app = create_app(TestConfig)
+    app = make_app(
+        TESTING=True,
+        WTF_CSRF_ENABLED=False,
+        ARCHIVES_LOCATION="/srv/archives",
+        USER_ARCHIVES_LOCATION=r"Z:\Archives",
+    )
 
     def raise_error(**kwargs):
         raise kwargs["thrown_exception"]

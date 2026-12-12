@@ -11,25 +11,14 @@ import pytest
 from rq.timeouts import JobTimeoutException
 from sqlalchemy import text
 
-from archives_application import create_app, db, utils
+from archives_application import db, utils
 from archives_application.main import main_tasks as tasks
 from archives_application.models import WorkerTaskModel
 
 
-class TestConfig:
-    SECRET_KEY = "backup-test"
-    SQLALCHEMY_DATABASE_URI = "sqlite://"
-    SQLALCHEMY_TRACK_MODIFICATIONS = False
-    GOOGLE_CLIENT_ID = "backup-test-client"
-    KEY_VALUE_STORE_URL = "redis://localhost:6379/0"
-
-
 @pytest.fixture()
-def app(tmp_path, monkeypatch):
-    class DiskConfig(TestConfig):
-        SQLALCHEMY_DATABASE_URI = f"sqlite:///{tmp_path / 'tasks.sqlite'}"
-
-    app = create_app(DiskConfig)
+def app(make_app, tmp_path, monkeypatch):
+    app = make_app(SQLALCHEMY_DATABASE_URI=f"sqlite:///{tmp_path / 'tasks.sqlite'}")
     backup_dir = tmp_path / "backups"
     backup_dir.mkdir()
     app.config["DATABASE_BACKUP_LOCATION"] = str(backup_dir)

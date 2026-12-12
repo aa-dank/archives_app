@@ -12,27 +12,16 @@ import pytest
 from rq.timeouts import JobTimeoutException
 from sqlalchemy import event, text
 
-from archives_application import create_app, db, utils
+from archives_application import db, utils
 from archives_application.archiver import archiver_tasks as tasks
 from archives_application.models import ArchivedFileModel, FileLocationModel, FileModel, UserModel, WorkerTaskModel
 
 
-class TestConfig:
-    SECRET_KEY = "confirmation-progress-test"
-    SQLALCHEMY_DATABASE_URI = "sqlite://"
-    SQLALCHEMY_TRACK_MODIFICATIONS = False
-    GOOGLE_CLIENT_ID = "confirmation-progress-test-client"
-    KEY_VALUE_STORE_URL = "redis://localhost:6379/0"
-
-
 @pytest.fixture()
-def app(tmp_path, monkeypatch, create_file_content_tables):
-    class DiskConfig(TestConfig):
-        SQLALCHEMY_DATABASE_URI = f"sqlite:///{tmp_path / 'confirmation.sqlite'}"
-
+def app(make_app, tmp_path, monkeypatch, create_file_content_tables):
     archive = tmp_path / "archive"
     archive.mkdir()
-    app = create_app(DiskConfig)
+    app = make_app(SQLALCHEMY_DATABASE_URI=f"sqlite:///{tmp_path / 'confirmation.sqlite'}")
     app.config["ARCHIVES_LOCATION"] = str(archive)
     monkeypatch.setattr(tasks, "app", app)
     tables = [WorkerTaskModel.__table__, UserModel.__table__, FileModel.__table__,

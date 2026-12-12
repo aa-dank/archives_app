@@ -58,7 +58,7 @@ provisioning are outside this implementation.
 - [Temporary-file maintenance](../archives_application/main/main_tasks.py):
   cleanup removes temporary files older than the configured lifespan. The
   current maintenance route supplies three days; cleanup runs when invoked.
-- [URL tests](../tests/test_shareable_search_urls.py):
+- [URL tests](../tests/archiver/test_shareable_search_urls.py):
   currently assert that reopening a search URL executes a fresh search and
   creates another workbook.
 

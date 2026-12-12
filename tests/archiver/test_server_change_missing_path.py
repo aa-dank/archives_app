@@ -1,21 +1,12 @@
 import pytest
 
-from archives_application import bcrypt, create_app, db
+from archives_application import bcrypt, db
 from archives_application.models import UserModel
 
 
-class TestConfig:
-    SECRET_KEY = "server-change-test"
-    SQLALCHEMY_DATABASE_URI = "sqlite://"
-    SQLALCHEMY_TRACK_MODIFICATIONS = False
-    GOOGLE_CLIENT_ID = "server-change-test-client"
-    KEY_VALUE_STORE_URL = "redis://localhost:6379/0"
-    USER_ARCHIVES_LOCATION = r"N:\PPDO"
-
-
 @pytest.fixture()
-def client(tmp_path):
-    app = create_app(TestConfig)
+def client(make_app, tmp_path):
+    app = make_app(USER_ARCHIVES_LOCATION=r"N:\PPDO")
     app.config["ARCHIVES_LOCATION"] = str(tmp_path)
     with app.app_context():
         UserModel.__table__.create(db.engine)

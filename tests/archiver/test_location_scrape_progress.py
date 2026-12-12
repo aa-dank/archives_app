@@ -12,17 +12,9 @@ import pytest
 from rq.timeouts import JobTimeoutException
 from sqlalchemy import event, text
 
-from archives_application import create_app, db, utils
+from archives_application import db, utils
 from archives_application.archiver import archiver_tasks as tasks
 from archives_application.models import ArchivedFileModel, FileLocationModel, FileModel, UserModel, WorkerTaskModel
-
-
-class TestConfig:
-    SECRET_KEY = "location-scrape-test"
-    SQLALCHEMY_DATABASE_URI = "sqlite://"
-    SQLALCHEMY_TRACK_MODIFICATIONS = False
-    GOOGLE_CLIENT_ID = "location-scrape-test-client"
-    KEY_VALUE_STORE_URL = "redis://localhost:6379/0"
 
 
 class FakeQueue:
@@ -40,13 +32,10 @@ class FakeQueue:
 
 
 @pytest.fixture()
-def app(tmp_path, monkeypatch, create_file_content_tables):
-    class DiskConfig(TestConfig):
-        SQLALCHEMY_DATABASE_URI = f"sqlite:///{tmp_path / 'location.sqlite'}"
-
+def app(make_app, tmp_path, monkeypatch, create_file_content_tables):
     archive = tmp_path / "archive"
     (archive / "Project1").mkdir(parents=True)
-    app = create_app(DiskConfig)
+    app = make_app(SQLALCHEMY_DATABASE_URI=f"sqlite:///{tmp_path / 'location.sqlite'}")
     app.config["ARCHIVES_LOCATION"] = str(archive)
     app.q = FakeQueue()
     monkeypatch.setattr(tasks, "app", app)

@@ -11,13 +11,19 @@ Select `ARCHIVES_CONFIG_FILE=test_config_wsl.json` for local commands, including
 the test suite. The deployment configuration must be migrated separately before
 it can be used with the required `KEY_VALUE_STORE_URL` setting.
 
-The existing regression suite requires the import-time configuration files described in [Configuration](configuration.md):
+The app reads the [configuration and OAuth files](configuration.md) at import time.
+Run the regression suite from the repository root.
 
 ```bash
-ARCHIVES_CONFIG_FILE=test_config_wsl.json uv run pytest
+ARCHIVES_CONFIG_FILE=test_config_wsl.json uv run --locked pytest
 ```
 
-The tests cover project metadata search and workbook exports, shareable CAAN/archive search URLs, Archive Search caching/refresh/retention, and missing-path server-change responses. They use SQLite fixtures, temporary directories, mocked search queries, and a deterministic test-only cache with a controllable UTC clock; they do not validate PostgreSQL full-text search, live SMB operations, OAuth, or an end-to-end worker deployment. Opt-in live key-value store contract checks are documented in [Operations](operations.md#archive-search-caching). Tests still need the configuration/OAuth files because importing the app loads its default configuration first.
+See the [testing guide](../tests/README.md) for running one area, adding tests,
+and sharing fixtures. Local tests use SQLite, temporary directories, mocked
+search queries, and a test cache with a controllable UTC clock. PostgreSQL
+full-text search, live SMB operations, OAuth, and end-to-end worker deployment
+need separate verification. [Operations](operations.md#archive-search-caching)
+describes the opt-in cache and RQ checks.
 
 CAAN Search includes the optional `caans.aliases` text column supplied by
 `business_services_db` Alembic revision `c8a4e2b7d190`. Apply that migration before
@@ -55,7 +61,7 @@ CDN reference automatically. When updating Plotly, sync and verify:
 
 ```bash
 uv sync --locked
-uv run --locked pytest tests/test_archiving_charts.py tests/test_contract_timeline.py
+uv run --locked pytest tests/timekeeper/test_archiving_charts.py tests/project_tools/test_contract_timeline.py
 ```
 
 Commit the lockfile and requirements export with dependency changes and restart

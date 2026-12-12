@@ -6,7 +6,6 @@ import pytest
 from flask import render_template
 from werkzeug.datastructures import FileStorage, MultiDict
 
-from archives_application import create_app
 from archives_application.archiver.forms import BatchInboxItemsForm, InboxItemForm, UploadFileForm
 
 
@@ -18,19 +17,9 @@ FORMS = (
 FILING_CODE = "E5 - Correspondence"
 
 
-class TestConfig:
-    TESTING = True
-    SECRET_KEY = "archive-forms-test"
-    SQLALCHEMY_DATABASE_URI = "sqlite://"
-    SQLALCHEMY_TRACK_MODIFICATIONS = False
-    GOOGLE_CLIENT_ID = "archive-forms-test"
-    KEY_VALUE_STORE_URL = "redis://localhost:6379/0"
-    WTF_CSRF_ENABLED = False
-
-
 @pytest.fixture(scope="module")
-def app():
-    return create_app(TestConfig)
+def app(make_app):
+    return make_app(TESTING=True, WTF_CSRF_ENABLED=False)
 
 
 def archive_form(form_class, **overrides):

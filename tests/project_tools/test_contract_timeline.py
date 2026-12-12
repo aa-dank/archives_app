@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import Date
 
-from archives_application import create_app, db
+from archives_application import db
 from archives_application.models import CAANModel, ContractModel, ProjectCaanModel, ProjectModel, UserModel
 from archives_application.plotting import PLOTLY_CDN_URL
 from archives_application.project_tools import project_info as service
@@ -237,18 +237,9 @@ def test_duration_key_colors_only_plotted_segments_and_keeps_recorded_values(ove
     assert figure["figure"]["layout"]["showlegend"] is False
 
 
-class TestConfig:
-    TESTING = True
-    SECRET_KEY = "contract-timeline-test"
-    SQLALCHEMY_DATABASE_URI = "sqlite://"
-    SQLALCHEMY_TRACK_MODIFICATIONS = False
-    GOOGLE_CLIENT_ID = "contract-timeline-test"
-    KEY_VALUE_STORE_URL = "redis://localhost:6379/0"
-
-
 @pytest.fixture()
-def app():
-    app = create_app(TestConfig)
+def app(make_app):
+    app = make_app(TESTING=True)
     tables = [UserModel.__table__, ProjectModel.__table__, CAANModel.__table__,
               ProjectCaanModel.__table__, ContractModel.__table__]
     with app.app_context():

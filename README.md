@@ -60,7 +60,7 @@ Archive search runs in the web process against PostgreSQL. The associated ingest
 | [users/](archives_application/users/), [timekeeper/](archives_application/timekeeper/), and [main/](archives_application/main/) | Authentication, timekeeping, configuration, diagnostics, and maintenance. |
 | [templates/](archives_application/templates/) and [static/](archives_application/static/) | Server-rendered interface, styles, and generated assets. |
 | [run.py](run.py) and [worker.py](worker.py) | Web application and RQ worker entry points. |
-| [tests/](tests/) | Regression coverage for project search/exports, shareable search URLs, and missing-path handling. |
+| [tests/](tests/README.md) | Regression tests by application area, setup instructions, and opt-in service checks. |
 
 ## Documentation
 

@@ -11,28 +11,20 @@ import pytest
 from sqlalchemy import event, text
 from rq.timeouts import JobTimeoutException
 
-from archives_application import create_app, db, utils
+from archives_application import db, utils
 from archives_application.archiver import archiver_tasks as tasks, routes
 from archives_application.models import FileLocationModel, FileModel, UserModel, WorkerTaskModel
 
 
-class TestConfig:
-    SECRET_KEY = "scrape-progress-test"
-    SQLALCHEMY_DATABASE_URI = "sqlite://"
-    SQLALCHEMY_TRACK_MODIFICATIONS = False
-    GOOGLE_CLIENT_ID = "scrape-progress-test-client"
-    KEY_VALUE_STORE_URL = "redis://localhost:6379/0"
-    USER_ARCHIVES_LOCATION = r"N:\Archives"
-
-
 @pytest.fixture()
-def app(tmp_path, monkeypatch):
+def app(make_app, tmp_path, monkeypatch):
     """Use a disposable on-disk database so a killed child cannot fake durability."""
     archive = tmp_path / "archive"
     archive.mkdir()
-    class DiskConfig(TestConfig):
-        SQLALCHEMY_DATABASE_URI = f"sqlite:///{tmp_path / 'tasks.sqlite'}"
-    app = create_app(DiskConfig)
+    app = make_app(
+        USER_ARCHIVES_LOCATION=r"N:\Archives",
+        SQLALCHEMY_DATABASE_URI=f"sqlite:///{tmp_path / 'tasks.sqlite'}",
+    )
     app.config["ARCHIVES_LOCATION"] = str(archive)
     monkeypatch.setattr(tasks, "app", app)
     tables = [WorkerTaskModel.__table__, FileModel.__table__, FileLocationModel.__table__, UserModel.__table__]

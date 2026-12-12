@@ -5,24 +5,15 @@ import flask
 import pandas as pd
 import pytest
 
-from archives_application import create_app, db
+from archives_application import db
 from archives_application.models import CAANModel
 from archives_application.archiver import routes as archive_routes
 from archives_application.archiver import archive_search as archive_search_service
 
 
-class TestConfig:
-    SECRET_KEY = "shareable-search-test"
-    SQLALCHEMY_DATABASE_URI = "sqlite://"
-    SQLALCHEMY_TRACK_MODIFICATIONS = False
-    GOOGLE_CLIENT_ID = "shareable-search-test-client"
-    KEY_VALUE_STORE_URL = "redis://localhost:6379/0"
-    WTF_CSRF_ENABLED = False
-
-
 @pytest.fixture()
-def app():
-    app = create_app(TestConfig)
+def app(make_app):
+    app = make_app(WTF_CSRF_ENABLED=False)
     with app.app_context():
         CAANModel.__table__.create(db.engine)
         db.session.add(CAANModel(id=1, caan="7110", name="Windows"))
@@ -30,11 +21,6 @@ def app():
         yield app
         db.session.remove()
         CAANModel.__table__.drop(db.engine)
-
-
-@pytest.fixture()
-def client(app):
-    return app.test_client()
 
 
 def test_caan_url_reruns_search_and_legacy_post_redirects(app, client):

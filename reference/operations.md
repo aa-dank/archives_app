@@ -396,7 +396,7 @@ Before enabling on the selected deployment, run the cache and RQ contract checks
 with `ARCHIVES_CACHE_TEST_URL` and `ARCHIVES_RQ_TEST_URL` set to that endpoint:
 
 ```bash
-.venv/bin/pytest -q tests/test_cache_store_contract.py tests/test_rq_store_contract.py
+.venv/bin/pytest -q tests/services
 ```
 
 This opt-in test uses unique `archives-cache-contract:<uuid>` keys, checks

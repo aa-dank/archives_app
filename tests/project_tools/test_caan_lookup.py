@@ -5,25 +5,18 @@ from urllib.parse import quote, urlsplit
 
 import pytest
 
-from archives_application import create_app, db
+from archives_application import db
 from archives_application.models import CAANModel, ProjectCaanModel, ProjectModel
 
 
-class TestConfig:
-    TESTING = True
-    SECRET_KEY = "caan-lookup-test"
-    SQLALCHEMY_DATABASE_URI = "sqlite://"
-    SQLALCHEMY_TRACK_MODIFICATIONS = False
-    GOOGLE_CLIENT_ID = "caan-lookup-test-client"
-    KEY_VALUE_STORE_URL = "redis://localhost:6379/0"
-    WTF_CSRF_ENABLED = False
-    USER_ARCHIVES_LOCATION = r"Z:\Archives"
-    GOOGLE_MAPS_EMBED_API_KEY = "test-map-key"
-
-
 @pytest.fixture()
-def app():
-    app = create_app(TestConfig)
+def app(make_app):
+    app = make_app(
+        TESTING=True,
+        WTF_CSRF_ENABLED=False,
+        USER_ARCHIVES_LOCATION=r"Z:\Archives",
+        GOOGLE_MAPS_EMBED_API_KEY="test-map-key",
+    )
     with app.app_context():
         db.engine.raw_connection().create_function(
             "btrim", 1, lambda value: value.strip() if value else value,
@@ -45,11 +38,6 @@ def app():
         db.session.remove()
         for table in reversed(tables):
             table.drop(db.engine)
-
-
-@pytest.fixture()
-def client(app):
-    return app.test_client()
 
 
 class Inputs(HTMLParser):

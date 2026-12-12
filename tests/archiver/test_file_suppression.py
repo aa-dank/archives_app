@@ -9,28 +9,19 @@ import pytest
 from flask import g
 from sqlalchemy import event, text
 
-from archives_application import bcrypt, create_app, db, utils
+from archives_application import bcrypt, db, utils
 from archives_application.archiver import archiver_tasks as tasks, archive_search as search
 from archives_application.archiver import file_info, server_edit
 from archives_application.models import ArchivedFileModel, FileLocationModel, FileModel, UserModel, WorkerTaskModel
 
 
-class TestConfig:
-    SECRET_KEY = "suppression-test"
-    SQLALCHEMY_DATABASE_URI = "sqlite://"
-    SQLALCHEMY_TRACK_MODIFICATIONS = False
-    GOOGLE_CLIENT_ID = "suppression-test-client"
-    KEY_VALUE_STORE_URL = "redis://localhost:6379/0"
-    USER_ARCHIVES_LOCATION = r"N:\Records"
-    WTF_CSRF_ENABLED = False
-
-
 @pytest.fixture
-def app(tmp_path, monkeypatch, create_file_content_tables):
-    class DiskConfig(TestConfig):
-        SQLALCHEMY_DATABASE_URI = f"sqlite:///{tmp_path / 'files.sqlite'}"
-
-    app = create_app(DiskConfig)
+def app(make_app, tmp_path, monkeypatch, create_file_content_tables):
+    app = make_app(
+        USER_ARCHIVES_LOCATION=r"N:\Records",
+        WTF_CSRF_ENABLED=False,
+        SQLALCHEMY_DATABASE_URI=f"sqlite:///{tmp_path / 'files.sqlite'}",
+    )
     archive = tmp_path / "archive"
     archive.mkdir()
     app.config["ARCHIVES_LOCATION"] = str(archive)
