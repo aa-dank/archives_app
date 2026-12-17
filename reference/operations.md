@@ -161,6 +161,25 @@ logout. Confirm the deployment's maintenance cron and RQ worker are running.
 
 RQ jobs are tracked in the `worker_tasks` table through `WorkerTaskModel`, including task ID, status, and results. Check both the worker logs and those records when an accepted operation does not finish. Task timeout values are measured in **seconds** throughout the queue helpers.
 
+Inbox batch tasks reserve their selected filenames in `worker_tasks` before queue
+publication. Queued and started batches keep those files hidden from inbox pages
+using the same inbox path; finished or failed batches release them. Results contain
+the user ID, inbox key, file names and per-file outcomes. Inbox pages show the
+owner's latest failure for a file still present; size and modification time help
+avoid showing a stale failure for a replacement file with the same name. Existing
+session-tracked batches retain their old behavior.
+Active batch records are excluded from age-based task cleanup.
+
+If queue publication returns an error, the app reports the task ID and retains
+the reservation because the queue might have accepted the job. A worker killed
+without recording completion can likewise leave a started task reserved. An
+operator must check RQ, worker logs, the inbox and destinations before resolving
+either condition. Do not release or retry while a worker may still process the
+files; a partially copied file or incomplete archive record may need manual
+reconciliation. After confirming the task cannot run, update its existing task
+record to `failed` while preserving `status_details` so the remaining inbox files
+become selectable. There is no automatic timeout-based release.
+
 Requires database revision `8e2b7c4d9a10`: task JSON is now `status_details`,
 and the model includes nullable `time_started` and `time_updated` columns.
 The shared queue helpers record `time_updated` at enqueue and every status/details

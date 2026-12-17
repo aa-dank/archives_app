@@ -21,6 +21,9 @@
         <div class="form-check">
           {{ subfield(class="form-check-input") }}
           {{ subfield.label(class="form-check-label") }}
+          {% if batch_failures and subfield._value() in batch_failures %}
+          <div class="text-danger">Previous batch: {{ batch_failures[subfield._value()] }}</div>
+          {% endif %}
         </div>
         {% endfor %}
       </div>

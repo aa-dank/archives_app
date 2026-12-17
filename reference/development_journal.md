@@ -3006,3 +3006,41 @@ and logout. No live archive, production server, or deployment was changed.
 
 Follow-on: deploy the web application and keep the existing maintenance cron
 and RQ worker running; cleanup timing depends on their successful operation.
+
+---
+
+## Entry 092 - Track inbox batches in worker task records
+**Date:** 2026-12-16
+**Author:** OpenAI Codex
+
+Inbox batch submission now records the user and selected filenames in the
+existing `worker_tasks.status_details` before publishing the RQ job. Inbox
+pages hide filenames in queued or started batches for that inbox and show the
+owner's latest completed failure next to files that remain. The worker records
+per-file progress, errors, file size and modification time; a changed file does
+not inherit an old error message. Invalid destination errors are recorded for
+each item without aborting the whole batch. Existing session-tracked batches
+retain their prior hiding and cleanup behavior. PostgreSQL advisory transaction
+locks serialize same-inbox reservations, including users with the same inbox
+handle; selected filenames are rechecked under the lock. Batch results are read
+once per request and refreshed under the lock. The inbox-item page skips general
+inbox files whose names are already present in the personal inbox, including
+hidden queued files. Failed copies warn users when a destination file may need
+checking before retry. No database schema or archive-copy behavior changes.
+
+Queue publication errors leave the task reserved because delivery may be
+ambiguous. Hard worker termination can also leave a started task reserved;
+operators must investigate and release it only after confirming it cannot run.
+Active batch task records are excluded from age-based cleanup. Existing task
+records lack batch ownership and cannot be retroactively attributed. Deploy web
+and worker changes together after draining old batches where possible.
+
+Affected components: inbox routes and templates, batch worker, queue helper,
+task maintenance, and operations guidance. Verification: the full suite passed
+390 tests with 3 optional live-store tests skipped; a later focused run covered
+the added general-inbox collision check. Focused checks cover reservation before
+publication, shared-inbox isolation, stale error suppression, per-file failures,
+failed/uncertain queue submission, legacy sessions, and task retention. No live PostgreSQL
+concurrency, RQ server, SMB share, or deployment was exercised; verify these in
+an appropriate environment before rollout. Destination filename collisions
+still follow the pre-existing overwrite behavior and require separate work.

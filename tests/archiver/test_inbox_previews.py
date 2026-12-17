@@ -9,7 +9,7 @@ from PIL import Image
 
 from archives_application import db, utils
 from archives_application.archiver import routes
-from archives_application.models import UserModel
+from archives_application.models import UserModel, WorkerTaskModel
 
 
 @pytest.fixture
@@ -24,6 +24,7 @@ def app(make_app, tmp_path, monkeypatch):
     monkeypatch.setattr(routes, 'find_indexed_file_by_path', lambda path: None)
     with app.app_context():
         UserModel.__table__.create(db.engine)
+        WorkerTaskModel.__table__.create(db.engine)
         db.session.add(UserModel(id=1, email='reader@example.org', active=True, roles='ARCHIVIST'))
         db.session.commit()
         yield app

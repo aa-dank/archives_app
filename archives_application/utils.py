@@ -14,6 +14,7 @@ import subprocess
 import sys
 import time
 import traceback
+import uuid
 from datetime import datetime, timezone
 from flask_login import current_user
 from functools import wraps
@@ -1263,13 +1264,16 @@ class RQTaskUtils:
     def enqueue_new_task(db, enqueued_function: callable, task_kwargs: Union[dict, None] = None,
                          enqueue_call_kwargs: Union[dict, None] = None,
                          task_info: Union[dict, None] = None,
-                         timeout: Union[int, None] = None):
+                         timeout: Union[int, None] = None, record_before_enqueue: bool = False):
         """
         Adds a function to the rq task queue to be executed asynchronously. The function must have a paramater called 'queue_id' which will
         give the function access to the task id of the rq task. This can be used for updating the status of the task in the database.
         :param function: function to be executed
         :param function_kwargs: keyword arguments for the function
         :param timeout: timeout for the function. Measured in seconds.
+        :param record_before_enqueue: commit tracking before publishing the job.
+            A queue error leaves the reservation in place because publication
+            may have succeeded despite a lost response; an operator must check.
         :return: Dictionary containing information about the task, including the task id.
         """
         
@@ -1288,6 +1292,8 @@ class RQTaskUtils:
 
 
         job_id = f"{enqueued_function.__name__}_{datetime.now().strftime(r'%Y%m%d%H%M%S')}"
+        if record_before_enqueue:
+            job_id += '_' + uuid.uuid4().hex
         
         # Check if job_id already exists in the database. If it does, add a random string to the end of it.
         while db.session.query(WorkerTaskModel).filter(WorkerTaskModel.task_id == job_id).first():
@@ -1303,22 +1309,35 @@ class RQTaskUtils:
         enqueue_call_kwargs['job_id'] = job_id
         enqueue_call_kwargs['func'] = enqueued_function
         enqueue_call_kwargs['kwargs'] = task_kwargs
+        if record_before_enqueue:
+            now = datetime.now()
+            db.session.add(WorkerTaskModel(task_id=job_id, time_enqueued=now,
+                                           time_updated=now, origin=flask.current_app.q.name,
+                                           function_name=enqueued_function.__name__, status='queued',
+                                           status_details=task_info))
+            db.session.commit()
         try:
             task = flask.current_app.q.enqueue_call(**enqueue_call_kwargs)
 
-        except redis.exceptions.ConnectionError:
-            raise ConnectionError("Failed to connect to the key-value store. Please ensure that the service is running and accessible.")
+        except Exception as error:
+            if record_before_enqueue:
+                raise RuntimeError(f"Could not confirm queue submission for job {job_id}. "
+                                   "The selected files remain reserved; contact an administrator to check the job.") from error
+            if isinstance(error, redis.exceptions.ConnectionError):
+                raise ConnectionError("Failed to connect to the key-value store. Please ensure that the service is running and accessible.") from error
+            raise
 
-        now = datetime.now()
-        new_task_record = WorkerTaskModel(task_id=job_id,
-                                          time_enqueued=now,
-                                          time_updated=now,
-                                          origin=task.origin,
-                                          function_name=enqueued_function.__name__,
-                                          status="queued",
-                                          status_details=task_info)
-        db.session.add(new_task_record)
-        db.session.commit()
+        if not record_before_enqueue:
+            now = datetime.now()
+            new_task_record = WorkerTaskModel(task_id=job_id,
+                                              time_enqueued=now,
+                                              time_updated=now,
+                                              origin=task.origin,
+                                              function_name=enqueued_function.__name__,
+                                              status="queued",
+                                              status_details=task_info)
+            db.session.add(new_task_record)
+            db.session.commit()
         results = task.__dict__
         results["task_id"] = job_id
         return results

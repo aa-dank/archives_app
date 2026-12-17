@@ -15,7 +15,7 @@ import pandas as pd
 from pathlib import PureWindowsPath
 from datetime import timedelta, datetime
 from flask_login import login_required, current_user
-from sqlalchemy import func
+from sqlalchemy import and_, func, or_, text
 
 
 # imports from this application
@@ -337,7 +337,56 @@ def find_indexed_file_by_path(filepath: str):
     file_hash = utils.FilesUtils.get_hash(filepath=filepath)
     return db.session.query(FileModel).filter(FileModel.hash == file_hash).first()
 
-def get_current_user_inbox_files(include_enqueued=False):
+def inbox_batch_results(user_id, inbox_path, refresh=False):
+    """Return this user's latest results and all active reservations for the inbox."""
+    inbox_key = os.path.normpath(inbox_path).casefold()
+    cache_key = (str(user_id), inbox_key)
+    cache = flask.request.environ.setdefault('archives.inbox_batch_results', {})
+    if not refresh and cache_key in cache:
+        return cache[cache_key]
+    owner = WorkerTaskModel.status_details['user_id'].as_string()
+    inbox = WorkerTaskModel.status_details['inbox_key'].as_string()
+    tasks = (db.session.query(WorkerTaskModel)
+             .filter(WorkerTaskModel.function_name == 'batch_process_inbox_task',
+                     or_(owner == str(user_id),
+                         and_(inbox == inbox_key, WorkerTaskModel.status.in_(('queued', 'started')))))
+             .populate_existing()
+             .order_by(WorkerTaskModel.time_enqueued.desc(), WorkerTaskModel.id.desc()).all())
+    results = {}
+    for task in tasks:
+        details = task.status_details or {}
+        for filename, info in details.get('items_to_archived', {}).items():
+            result = {'task_status': task.status, **info}
+            if task.status in ('queued', 'started'):
+                # Any live reservation takes precedence over a newer result.
+                results[filename] = result
+            else:
+                results.setdefault(filename, result)
+    cache[cache_key] = results
+    return results
+
+
+def inbox_batch_failures(filenames):
+    """Explain the latest finished batch failure for files still in the inbox."""
+    inbox_path = os.path.join(flask.current_app.config['ARCHIVIST_INBOX_LOCATION'], get_user_handle())
+    results = inbox_batch_results(current_user.id, inbox_path)
+    failures = {}
+    for name in filenames:
+        item = results.get(name, {})
+        if item.get('task_status') in ('finished', 'failed') and not item.get('archived', False):
+            identity = item.get('identity')
+            if identity:
+                try:
+                    stat = os.stat(os.path.join(inbox_path, name))
+                except OSError:
+                    continue
+                if identity != [stat.st_size, stat.st_mtime_ns]:
+                    continue
+            failures[name] = item.get('error') or 'The batch did not finish processing this file.'
+    return failures
+
+
+def get_current_user_inbox_files(include_enqueued=False, refresh_batches=False):
     """
     Returns a list of files in the inbox directory to be processed.
     """
@@ -347,7 +396,11 @@ def get_current_user_inbox_files(include_enqueued=False):
     if not os.path.exists(user_inbox_path):
         return []
 
-    user_enqueued_files = flask.session[current_user.email].get('files_enqueued_in_batch', [])
+    # Retain the old session list for batches submitted before this deployment.
+    user_enqueued_files = set(flask.session.get(current_user.email, {}).get('files_enqueued_in_batch', []))
+    if not include_enqueued:
+        user_enqueued_files.update(name for name, item in inbox_batch_results(current_user.id, user_inbox_path, refresh_batches).items()
+                                   if item['task_status'] in ('queued', 'started'))
     inbox_contents = os.listdir(user_inbox_path)
     inbox_files = []
     for thing in inbox_contents:
@@ -1753,13 +1806,18 @@ def inbox_item():
         # if no files in the user inbox, move a file from the INBOX directory to the user inbox to be processed.
         # This avoids other users from processing the same file, creating errors.
         if not user_inbox_files:
+            # A queued file can be hidden while still present on disk. Do not
+            # move a same-named general-inbox file over it.
+            existing_names = {name.casefold() for name in os.listdir(user_inbox_path)}
             general_inbox_files = [t for t in os.listdir(inbox_path) if
-                                   os.path.isfile(os.path.join(inbox_path, t)) and not (exclude_filenames(t) or exclude_extensions(t))]
+                                   os.path.isfile(os.path.join(inbox_path, t))
+                                   and t.casefold() not in existing_names
+                                   and not (exclude_filenames(t) or exclude_extensions(t))]
 
             # if there are no files to archive in either the user inbox or the archivist inbox we will send the user to
             # the homepage.
             if not general_inbox_files:
-                flask.flash("The archivist inboxes are empty. Add files to the inbox directories to archive them.", 'info')
+                flask.flash("No additional inbox files are available to process.", 'info')
                 return flask.redirect(flask.url_for('main.home'))
 
             item_path = os.path.join(inbox_path, general_inbox_files[0])
@@ -1963,6 +2021,7 @@ def inbox_item():
 
         return flask.render_template('inbox_item.html', title='Inbox', form=form, item_filename=arch_file_filename,
                                      preview_image=preview_image_url,
+                                     batch_failures=inbox_batch_failures([arch_file_filename]),
                                      indexed_archive_locations=indexed_archive_locations)
 
     except Exception as e:
@@ -2063,12 +2122,22 @@ def batch_process_inbox():
             if not ((form.project_number.data and form.destination_directory.data) or form.destination_path.data):
                 raise Exception("Missing required fields -- either project_number and destination_directory or just a destination_path")
             
-            # get the selected files from the form and add them to the session so they can be removed from the subsequent form render
             selected_files = form.items_to_archive.data
-            if selected_files:
-                if not flask.session.get(current_user.email, {}).get('files_enqueued_in_batch', None):
-                    flask.session[current_user.email]['files_enqueued_in_batch'] = []
-                flask.session[current_user.email]['files_enqueued_in_batch'] += selected_files
+            # Serialize reservations for this inbox until the queued task record
+            # is committed. The file list is validated again under the lock.
+            inbox_key = os.path.normpath(user_inbox_path).casefold()
+            if db.session.get_bind().dialect.name == 'postgresql':
+                # Acquire an advisory lock on the inbox to prevent concurrent processing.
+                db.session.execute(text('SELECT pg_advisory_xact_lock(hashtext(:scope), hashtext(:inbox))'),
+                                   {'scope': 'archives_inbox_batch', 'inbox': inbox_key})
+            
+            # Check for available files in the user's inbox after acquiring the lock.
+            available = set(get_current_user_inbox_files(refresh_batches=True))
+            if len(set(selected_files)) != len(selected_files) or not set(selected_files) <= available:
+                raise ValueError('Some selected files are no longer available; refresh the inbox and try again.')
+            batch_info = {'user_id': str(current_user.id), 'inbox_key': inbox_key,
+                          'items_to_archived': {name: {'archived': False} for name in selected_files},
+                          'errors': []}
 
             batch_archiving_params = {'user_id': current_user.id,
                                     'inbox_path': user_inbox_path,
@@ -2085,7 +2154,7 @@ def batch_process_inbox():
                                                   time_enqueued=str(datetime.now()),
                                                   origin='test',
                                                   function_name = batch_process_inbox_task.__name__,
-                                                  status= "queued")
+                                                  status= "queued", status_details=batch_info)
                 db.session.add(new_task_record)
                 db.session.commit()
                 batch_archiving_params['queue_id'] = test_task_id
@@ -2099,6 +2168,8 @@ def batch_process_inbox():
                 nq_results = utils.RQTaskUtils.enqueue_new_task(db=db,
                                                                 enqueued_function=batch_process_inbox_task,
                                                                 task_kwargs=batch_archiving_params,
+                                                                task_info=batch_info,
+                                                                record_before_enqueue=True,
                                                                 timeout=None)
                 message = f"Batch archiving task enqueued (job id: {nq_results['_id']})\nStay clear of the effected files while the operation processes them."
                 flask.flash(message, 'success')
@@ -2106,7 +2177,8 @@ def batch_process_inbox():
                 return flask.redirect(flask.url_for('archiver.batch_process_inbox', values=testing_params))
     
         testing_params = None if not testing else {'test': str(bool(testing))}
-        return flask.render_template('batch_process_inbox.html', title='Batch Process Inbox', form=form, values=testing_params)
+        return flask.render_template('batch_process_inbox.html', title='Batch Process Inbox', form=form,
+                                     values=testing_params, batch_failures=inbox_batch_failures(user_inbox_files))
     
     except Exception as e:
         return utils.FlaskAppUtils.web_exception_subroutine(

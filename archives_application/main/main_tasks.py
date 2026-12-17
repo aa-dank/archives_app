@@ -129,6 +129,9 @@ class AppCustodian:
                 records = WorkerTaskModel.query.filter(WorkerTaskModel.time_enqueued < expiration_date,
                                                        WorkerTaskModel.function_name == task_type)\
                                                 .all()
+                if task_type == 'batch_process_inbox_task':
+                    # Active or uncertain batches retain their inbox reservations.
+                    records = [record for record in records if record.status not in ('queued', 'started')]
                 if records:
                     log["records_removed"] += len(records)
                     [db.session.delete(record) for record in records]

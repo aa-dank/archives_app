@@ -762,23 +762,24 @@ def batch_process_inbox_task(user_id: str, inbox_path: str, notes: str, items_to
     with app.app_context():
 
         db = flask.current_app.extensions['sqlalchemy']
-        utils.RQTaskUtils.initiate_task_subroutine(q_id=queue_id, sql_db=db)
         items_to_archive = {item: {'archived': False} for item in items_to_archive}
-        log = {"task_id": queue_id, 'items_to_archived':items_to_archive, 'errors':[]}
+        log = {"task_id": queue_id, 'user_id': str(user_id),
+               'inbox_key': os.path.normpath(inbox_path).casefold(),
+               'items_to_archived':items_to_archive, 'errors':[]}
+        utils.RQTaskUtils.initiate_task_subroutine(q_id=queue_id, sql_db=db, task_result=log)
         try:
             archives_location = flask.current_app.config.get('ARCHIVES_LOCATION')
             for some_item, _ in items_to_archive.items():
+                item_path = os.path.join(inbox_path, some_item)
                 try:
+                    item_stat = os.stat(item_path)
+                    item_size = item_stat.st_size
+                    log['items_to_archived'][some_item]['identity'] = [item_size, item_stat.st_mtime_ns]
                     app_destination_path = None
                     if destination_path:
                         app_destination_path = utils.FlaskAppUtils.user_path_to_app_path(path_from_user=destination_path,
                                                                                          app=flask.current_app)
                         app_destination_path = os.path.join(app_destination_path, some_item)
-                    item_path = os.path.join(inbox_path, some_item)
-                    if not os.path.exists(item_path):
-                        raise Exception(f"Item does not exist: {item_path}")
-                    
-                    item_size = os.path.getsize(item_path)
                     item_to_archive = ArchivalFile(current_path=item_path,
                                                    archives_location=archives_location,
                                                    directory_choices=flask.current_app.config.get('DIRECTORY_CHOICES'),
@@ -791,6 +792,10 @@ def batch_process_inbox_task(user_id: str, inbox_path: str, notes: str, items_to
 
                     if not archiving_success:
                         log['errors'].append(f"Error archiving {item_path}: {archiving_error}")
+                        error_message = str(archiving_error)
+                        if item_to_archive.cached_destination_path and os.path.exists(item_to_archive.cached_destination_path):
+                            error_message += ' A destination file may already exist; check it before retrying.'
+                        log['items_to_archived'][some_item]['error'] = error_message
                         continue
 
                     log["items_to_archived"][some_item]['archived'] = True
@@ -819,8 +824,12 @@ def batch_process_inbox_task(user_id: str, inbox_path: str, notes: str, items_to
                                                                     enqueued_function=add_file_to_db_task,
                                                                     task_kwargs=add_file_params)
                 except Exception as e:
+                    utils.FlaskAppUtils.attempt_db_rollback(db)
+                    log['items_to_archived'][some_item]['error'] = str(e)
                     log['errors'].append(f"Error archiving {item_path}:\nException: {str(e)}\nTraceback: {traceback.format_exc()}")
                     continue
+                finally:
+                    utils.RQTaskUtils.update_task_subroutine(sql_db=db, q_id=queue_id, status_details=log)
             
             utils.RQTaskUtils.complete_task_subroutine(q_id=queue_id, sql_db=db, task_result=log)
             return log
