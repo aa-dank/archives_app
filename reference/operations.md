@@ -154,6 +154,11 @@ cleanup continues. Cleanup runs when maintenance is invoked; the repository
 does not install a scheduler. Review these retention periods and retain
 independent recovery copies before scheduling cleanup.
 
+Inbox previews use randomly named files in `static/temp_files` and follow the
+ordinary three-day temporary-file policy. The cleanup task removes eligible
+previews on its next run; the web session no longer tracks or deletes them at
+logout. Confirm the deployment's maintenance cron and RQ worker are running.
+
 RQ jobs are tracked in the `worker_tasks` table through `WorkerTaskModel`, including task ID, status, and results. Check both the worker logs and those records when an accepted operation does not finish. Task timeout values are measured in **seconds** throughout the queue helpers.
 
 Requires database revision `8e2b7c4d9a10`: task JSON is now `status_details`,

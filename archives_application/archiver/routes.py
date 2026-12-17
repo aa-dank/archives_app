@@ -8,6 +8,7 @@ import io
 import json
 import os
 import random
+import secrets
 import shutil
 import traceback
 import pandas as pd
@@ -28,6 +29,34 @@ from archives_application import db, bcrypt
 
 
 archiver = flask.Blueprint('archiver', __name__)
+
+
+def create_inbox_preview(source_path: str, extension: str) -> str:
+    """Create a uniquely named temporary preview and return its filesystem path."""
+    preview_dir = utils.FlaskAppUtils.create_temp_filepath()
+    preview_extension = '.png' if extension in {'pdf', 'tif', 'tiff'} else f'.{extension}'
+    while True:
+        preview_path = os.path.join(preview_dir, f'inbox_preview_{secrets.token_hex(24)}{preview_extension}')
+        try:
+            fd = os.open(preview_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+            os.close(fd)
+            break
+        except FileExistsError:
+            continue
+    try:
+        if extension == 'pdf':
+            utils.FilesUtils.pdf_preview_image(source_path, preview_dir, output_path=preview_path)
+        elif extension in {'tif', 'tiff'}:
+            utils.FilesUtils.convert_tiff(source_path, preview_dir, output_file_type='png', output_path=preview_path)
+        else:
+            shutil.copyfile(source_path, preview_path)
+        return preview_path
+    except Exception:
+        try:
+            os.remove(preview_path)
+        except OSError:
+            flask.current_app.logger.warning('Could not remove incomplete inbox preview', exc_info=True)
+        raise
 
 EXCLUDED_FILENAMES = ['Thumbs.db', 'thumbs.db', 'desktop.ini']
 EXCLUDED_FILE_EXTENSIONS = ['DS_Store', '.ini', '.git']
@@ -1744,7 +1773,6 @@ def inbox_item():
             flask.flash("File has disappeared.", 'info')
             return flask.redirect(flask.url_for('main.home'))
 
-        preview_generated = False
         preview_image_url = get_no_preview_placeholder_url()
         # Create the file preview image if it is a pdf
         arch_file_preview_image_path = None
@@ -1752,10 +1780,8 @@ def inbox_item():
         str_filepath_extension = lambda pth: pth.split(".")[-1].lower() # function to get the file extension from a path string
         if str_filepath_extension(arch_file_filename) in ['pdf']:
             try:
-                arch_file_preview_image_path = utils.FilesUtils.pdf_preview_image(pdf_path=arch_file_path,
-                                                                                  image_destination=utils.FlaskAppUtils.create_temp_filepath(''))
+                arch_file_preview_image_path = create_inbox_preview(arch_file_path, 'pdf')
                 preview_image_url = flask.url_for(r"static", filename="temp_files/" + utils.FileServerUtils.split_path(arch_file_preview_image_path)[-1])
-                preview_generated = True
             
             except Exception as e:
                 m = f"Issue creating preview image for the pdf file, {arch_file_filename}\n(hint: Use 'Upload File' and/or check if the pdf is corrupted.)"
@@ -1768,18 +1794,14 @@ def inbox_item():
         # if the file is a tiff, create a preview image that can be rendered in html
         tiff_file_extensions = ['tif', 'tiff']
         if str_filepath_extension(arch_file_filename) in tiff_file_extensions:
-            arch_file_preview_image_path = utils.FilesUtils.convert_tiff(tiff_path=arch_file_path,
-                                                                         destination_directory=utils.FlaskAppUtils.create_temp_filepath(''),
-                                                                         output_file_type='png')
+            arch_file_preview_image_path = create_inbox_preview(arch_file_path, str_filepath_extension(arch_file_filename))
             preview_image_url = flask.url_for(r"static", filename="temp_files/" + utils.FileServerUtils.split_path(arch_file_preview_image_path)[-1])
 
         # If the filetype can be rendered natively in html, copy file as preview of itself if the file is an image
         image_file_extensions = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'bmp']
         if str_filepath_extension(arch_file_filename) in image_file_extensions:
-            preview_path = utils.FlaskAppUtils.create_temp_filepath(arch_file_filename)
-            shutil.copy2(arch_file_path, preview_path)
+            preview_path = create_inbox_preview(arch_file_path, str_filepath_extension(arch_file_filename))
             preview_image_url = flask.url_for(r"static", filename="temp_files/" + utils.FileServerUtils.split_path(preview_path)[-1])
-            preview_generated = True
 
         matching_indexed_file = find_indexed_file_by_path(arch_file_path)
         indexed_archive_locations = []
@@ -1800,12 +1822,6 @@ def inbox_item():
                 for location in matching_locations
             ]
         
-        # If we made a preview image, record the path in the session so it can be removed upon logout
-        if preview_generated:
-            if not flask.session[current_user.email].get('temporary files'):
-                flask.session[current_user.email]['temporary files'] = []
-            flask.session[current_user.email]['temporary files'].append(preview_image_url)
-
         form = archiver_forms.InboxItemForm()
         form.destination_directory.choices = sorted(flask.current_app.config.get('DIRECTORY_CHOICES'))
 

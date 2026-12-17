@@ -1112,12 +1112,13 @@ class FilesUtils:
         return clean_filename
 
     @staticmethod
-    def pdf_preview_image(pdf_path, image_destination, max_width=1080):
+    def pdf_preview_image(pdf_path, image_destination, max_width=1080, output_path=None):
         """
         Generates a PNG preview image for the first page of a PDF file.
         :param pdf_path: Path to the source PDF file.
         :param image_destination: Directory to save the generated PNG preview.
         :param max_width: Maximum width of the output image in pixels; image is resized if wider.
+        :param output_path: Optional explicit path for the PNG preview.
         :return: Path to the generated PNG file.
         :raises ValueError: If the PDF has no pages.
         """
@@ -1126,7 +1127,7 @@ class FilesUtils:
         pdf_filename = FileServerUtils.split_path(pdf_path)[-1]
         preview_filename = ".".join(pdf_filename.split(".")[:-1])
         preview_filename += ".png"
-        output_path = os.path.join(image_destination, preview_filename)
+        output_path = output_path or os.path.join(image_destination, preview_filename)
         try:
             with fitz.open(pdf_path) as fitz_doc:
                 if fitz_doc.page_count == 0:
@@ -1155,7 +1156,7 @@ class FilesUtils:
         return output_path
 
     @staticmethod
-    def convert_tiff(tiff_path: str, destination_directory: str = None, output_file_type: str = 'jpg', max_width=1080):
+    def convert_tiff(tiff_path: str, destination_directory: str = None, output_file_type: str = 'jpg', max_width=1080, output_path: str = None):
         """
         Converts a tiff file to a jpg or png file. If a destination directory is not provided, the converted file will be
         saved in the same directory as the original file. If a destination directory is provided, the converted file will
@@ -1164,6 +1165,7 @@ class FilesUtils:
         :param tiff_path: path to the tiff file to be converted
         :param destination_directory: directory to save the converted file in
         :param output_file_type: the type of file to convert to. Must be either 'jpg' or 'png'
+        :param output_path: Optional explicit path for the converted image.
         :param max_width: the maximum width of the converted file in pixels
         :return: path to the converted file
         """
@@ -1179,7 +1181,7 @@ class FilesUtils:
         
         tiff_filename = os.path.basename(tiff_path)
         converted_filename = ".".join(tiff_filename.split(".")[:-1]) + "." + output_file_type
-        converted_path = os.path.join(destination_directory, converted_filename)
+        converted_path = output_path or os.path.join(destination_directory, converted_filename)
 
         with Image.open(tiff_path) as tiff:
             

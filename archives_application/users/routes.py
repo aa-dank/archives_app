@@ -2,7 +2,6 @@
 
 import flask
 import json
-import os
 import requests
 from flask_login import login_user, logout_user, login_required, current_user
 from archives_application import db, bcrypt
@@ -30,7 +29,19 @@ def get_google_provider_urls():
 def user_login_flow(user):
     login_user(user)
     flask.session[user.email] = {}
-    flask.session[user.email]['temporary files'] = []
+
+
+@users.before_app_request
+def discard_legacy_preview_session_paths():
+    """Remove obsolete preview lists from existing signed sessions."""
+    if not any(isinstance(value, dict) and 'temporary files' in value
+               for value in flask.session.values()):
+        return
+    if current_user.is_authenticated:
+        user_data = flask.session.get(current_user.email)
+        if isinstance(user_data, dict) and 'temporary files' in user_data:
+            user_data.pop('temporary files')
+            flask.session.modified = True
 
 
 @users.route("/choose_login")
@@ -282,15 +293,7 @@ def login():
 @users.route("/logout")
 @login_required
 def logout():
-    # before logging out we will delete their temporary files and remove their dict from the session
-    if flask.session.get(current_user.email):
-        temp_files = flask.session.get(current_user.email).get('temporary files') #TODO DELETE old files
-        for file_path in temp_files:
-            try:
-                os.remove(file_path)
-            except:
-                pass
-        flask.session.pop(current_user.email)
+    flask.session.pop(current_user.email, None)
     logout_user()
     flask.flash(f'You have logged out. Good-bye.', 'success')
     return flask.redirect(flask.url_for('main.home'))

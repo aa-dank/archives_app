@@ -2978,3 +2978,31 @@ Follow-on: ensure upstream revision `c8a4e2b7d190` is applied before deploying
 the updated model, then deploy the Python and templates together and restart
 web/worker processes. Once deployed, adding aliases requires no app restart or
 cache refresh. Continue maintaining one alias per line outside FileMaker sync.
+
+---
+
+## Entry 091 - Isolate inbox previews and stop storing their paths in sessions
+**Date:** 2026-12-16
+**Author:** OpenAI Codex
+
+Inbox PDF, TIFF, and image previews now use independently generated,
+unpredictable filenames reserved exclusively in the existing temporary directory.
+This prevents same-named inbox files from overwriting each other's previews.
+Incomplete previews are removed on generation failure. Preview paths are no
+longer accumulated in signed browser sessions or deleted at logout; a request
+from an existing authenticated session removes its legacy preview-path list
+while retaining its other session data.
+
+Affected components: inbox preview generation, preview conversion helpers,
+login/logout session handling, and operations documentation. Ordinary temporary
+files retain the existing three-day eligibility period and are removed by the
+next scheduled maintenance task. No cache, database, or worker-task changes.
+
+Verification: the full suite passed with 379 tests and 3 optional live-store
+tests skipped. Eight focused preview tests passed, including an additional
+reservation-collision test added after the full run; they cover distinct PDF,
+TIFF, PNG, and JPEG previews, failed generation, existing-session migration,
+and logout. No live archive, production server, or deployment was changed.
+
+Follow-on: deploy the web application and keep the existing maintenance cron
+and RQ worker running; cleanup timing depends on their successful operation.
